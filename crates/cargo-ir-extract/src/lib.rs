@@ -13,8 +13,10 @@
 
 mod extract;
 mod rename;
+mod roots;
 
 pub use extract::{
     cache_key, extract_bitcode, CacheKeyInput, ExtractConfig, ExtractedBitcode, RUSTC_FLAGS,
 };
-pub use rename::apply_rename_rules;
+pub use rename::{apply_rename_rules, validate_call_arities};
+pub use roots::inject_root_globals;

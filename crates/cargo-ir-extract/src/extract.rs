@@ -405,7 +405,8 @@ pub fn extract_bitcode(config: &ExtractConfig) -> anyhow::Result<ExtractedBitcod
     let renamed_symbols = if fresh {
         cached.expect("fresh implies cached").renamed_symbols
     } else {
-        let renames = link_and_rename(config, &dep_bcs, &merged_raw, &merged_ll, &merged_bc)?;
+        let renames =
+            link_and_rename(config, &dep_bcs, &merged_raw, &merged_ll, &merged_bc)?;
         let manifest = LinkManifest {
             inputs: desired.inputs,
             renamed_symbols: renames.clone(),
@@ -478,8 +479,33 @@ fn link_and_rename(
     let original = fs::read_to_string(merged_ll).with_context(|| {
         format!("read disassembled module {}", merged_ll.display())
     })?;
-    let (renamed, applied) = apply_rename_rules(&original);
-    fs::write(merged_ll, &renamed)
+
+    // 1. Signature-aware allocator rename (falls back to alternate
+    //    classified names when a crate declares its own malloc/free).
+    let (renamed, mut applied) = apply_rename_rules(&original)
+        .map_err(|err| anyhow!("allocator symbol rename failed: {err}"))?;
+
+    // 2. Address-taken roots for the crate's source-declared `pub fn`
+    //    entry points so SABER registers their allocation sources
+    //    (isUncalledFunction guard).
+    let crate_root = config
+        .manifest_path
+        .parent()
+        .ok_or_else(|| anyhow!("manifest path has no parent"))?;
+    let (with_roots, root_count) = crate::roots::inject_root_globals(&renamed, crate_root);
+    if root_count > 0 {
+        applied.push((
+            "@__svf_guard_roots".to_string(),
+            format!("address-taken roots for {root_count} crate entry point(s)"),
+        ));
+    }
+
+    // 3. Loud rejection of arity-inconsistent modules — the failure mode
+    //    that previously reached SVF and tripped its getObjectNode assert.
+    crate::rename::validate_call_arities(&with_roots)
+        .map_err(|err| anyhow!("linked module failed arity validation: {err}"))?;
+
+    fs::write(merged_ll, &with_roots)
         .with_context(|| format!("write {}", merged_ll.display()))?;
 
     if !applied.is_empty() {
@@ -504,7 +530,7 @@ fn link_and_rename(
             );
         }
     } else {
-        // Nothing to rename: the raw link is already analysis-ready.
+        // Nothing to rename or root: the raw link is already analysis-ready.
         fs::copy(merged_raw, merged_bc)
             .with_context(|| format!("copy {} to {}", merged_raw.display(), merged_bc.display()))?;
     }

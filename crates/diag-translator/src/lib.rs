@@ -11,10 +11,12 @@
 #![forbid(unsafe_code)]
 
 mod constraints;
+mod origin;
 mod parser;
 mod spans;
 
 pub use constraints::structural_constraint;
+pub use origin::OriginIndex;
 pub use parser::{
     build_report, parse_rupta_output, parse_saber_output, parse_wpa_output, ParsedFindings,
 };

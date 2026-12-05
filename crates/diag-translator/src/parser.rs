@@ -40,12 +40,16 @@ pub struct ParsedFindings {
     pub diagnostics: Vec<SvfDiagnostic>,
     /// Findings discarded because no location resolved inside the crate.
     pub dropped_out_of_crate: usize,
+    /// AE-origin findings discarded because their dereference provenance
+    /// proved the pointer non-null (see [`crate::OriginIndex`]).
+    pub suppressed_origin: usize,
 }
 
 impl ParsedFindings {
     pub fn merge(&mut self, other: ParsedFindings) {
         self.diagnostics.extend(other.diagnostics);
         self.dropped_out_of_crate += other.dropped_out_of_crate;
+        self.suppressed_origin += other.suppressed_origin;
     }
 }
 
@@ -310,14 +314,40 @@ pub fn parse_saber_output(
 
 /// Parse one WPA invocation's output. WPA shares `SVFBugReport`'s terminal
 /// format for its null-deref and overflow findings.
+///
+/// `origin` optionally carries the module disassembly index: AE-origin
+/// rules (`SVF-NULL-DEREF-005`, `SVF-BUF-007`) whose dereference
+/// provenance proves the pointer non-null are suppressed through it.
+/// SABER-origin rules are never subject to suppression.
 pub fn parse_wpa_output(
     stdout: &str,
     stderr: &str,
     crate_root: &Path,
     workspace_root: &Path,
+    origin: Option<&crate::OriginIndex>,
 ) -> ParsedFindings {
     let combined = format!("{stdout}\n{stderr}");
-    parse_output(&combined, crate_root, workspace_root)
+    let mut findings = parse_output(&combined, crate_root, workspace_root);
+    if let Some(origin) = origin {
+        let mut suppressed = 0usize;
+        let mut kept = Vec::with_capacity(findings.diagnostics.len());
+        for diag in findings.diagnostics {
+            let ae_origin =
+                diag.rule_id == rules::NULL_DEREF || diag.rule_id == rules::BUFFER_OVERFLOW;
+            let drop = ae_origin
+                && diag.primary_span.as_ref().is_some_and(|span| {
+                    origin.suppresses(&span.file, span.line_start, span.col_start)
+                });
+            if drop {
+                suppressed += 1;
+            } else {
+                kept.push(diag);
+            }
+        }
+        findings.diagnostics = kept;
+        findings.suppressed_origin += suppressed;
+    }
+    findings
 }
 
 /// Parse RUPTA's output.
@@ -466,9 +496,67 @@ mod tests {
         let (crate_root, workspace_root) = roots();
         let wpa = "\t FullNullPtrDereference : dereference at : \
 ({ \"ln\": 44, \"cl\": 21, \"fl\": \"src/lib.rs\" })\n";
-        let findings = parse_wpa_output(wpa, "", &crate_root, &workspace_root);
+        let findings = parse_wpa_output(wpa, "", &crate_root, &workspace_root, None);
         assert_eq!(findings.diagnostics.len(), 1);
         assert_eq!(findings.diagnostics[0].rule_id, rules::NULL_DEREF);
+    }
+
+    #[test]
+    fn origin_index_suppresses_only_classified_ae_findings() {
+        use crate::OriginIndex;
+        let (crate_root, workspace_root) = roots();
+
+        // Disassembly: `audit(&self)` dereferences its reference argument
+        // at src/lib.rs:44:21 — origin classifies it non-null (rule 1).
+        let ll = "
+define void @audit(ptr align 8 %self) unnamed_addr #0 !dbg !7 {
+start:
+  %self.dbg.spill = alloca [8 x i8], align 8
+  store ptr %self, ptr %self.dbg.spill, align 8
+    #dbg_declare(ptr %self.dbg.spill, !17, !DIExpression(), !12)
+  %0 = getelementptr inbounds i8, ptr %self, i64 8, !dbg !12
+  %_0 = load i64, ptr %0, align 8, !dbg !12
+  ret void, !dbg !13
+}
+!1 = !DIFile(filename: \"src/lib.rs\", directory: \"/ws/case_01_raw_ptr_uaf\")
+!7 = distinct !DISubprogram(name: \"audit\", scope: !1, file: !1, line: 43, type: !8, scopeLine: 43, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition, unit: !0)
+!8 = !DISubroutineType(types: !9)
+!9 = !{!10, !11}
+!10 = !DIBasicType(name: \"void\", encoding: DW_ATE_unsigned)
+!11 = !DIDerivedType(tag: DW_TAG_pointer_type, name: \"&c1::S\", baseType: !18, size: 64)
+!18 = !DICompositeType(tag: DW_TAG_structure_type, name: \"S\", file: !1, elements: !{}, size: 64)
+!12 = !DILocation(line: 44, column: 21, scope: !7)
+!13 = !DILocation(line: 46, column: 1, scope: !7)
+!17 = !DILocalVariable(name: \"self\", arg: 1, scope: !7, file: !1, line: 43, type: !11)
+";
+        let mut sources = std::collections::HashMap::new();
+        sources.insert(
+            "src/lib.rs".to_string(),
+            "pub fn audit(&self) {\n    self.x\n}\n".to_string(),
+        );
+        let origin = OriginIndex::parse(ll, &crate_root, &sources);
+
+        // AE finding at the classified location is suppressed…
+        let ae = "\t FullNullPtrDereference : dereference at : \
+({ \"ln\": 44, \"cl\": 21, \"fl\": \"src/lib.rs\" })\n";
+        let findings = parse_wpa_output(ae, "", &crate_root, &workspace_root, Some(&origin));
+        assert!(findings.diagnostics.is_empty());
+        assert_eq!(findings.suppressed_origin, 1);
+
+        // …an unclassified location still reports…
+        let other = "\t FullNullPtrDereference : dereference at : \
+({ \"ln\": 44, \"cl\": 33, \"fl\": \"src/lib.rs\" })\n";
+        let findings = parse_wpa_output(other, "", &crate_root, &workspace_root, Some(&origin));
+        assert_eq!(findings.diagnostics.len(), 1);
+        assert_eq!(findings.suppressed_origin, 0);
+
+        // …and a SABER finding at the very suppressed location is never
+        // filtered: suppression applies only to AE-origin rules.
+        let saber = "\t NeverFree : memory allocation at : \
+({ \"ln\": 44, \"cl\": 21, \"fl\": \"src/lib.rs\" })\n";
+        let findings = parse_saber_output("", saber, &crate_root, &workspace_root);
+        assert_eq!(findings.diagnostics.len(), 1);
+        assert_eq!(findings.diagnostics[0].rule_id, rules::LEAK);
     }
 
     #[test]

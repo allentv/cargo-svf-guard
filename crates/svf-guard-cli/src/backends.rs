@@ -16,7 +16,8 @@ use svf_guard_core::{
 };
 
 use diag_translator::{
-    build_report, parse_rupta_output, parse_saber_output, parse_wpa_output, ParsedFindings,
+    build_report, parse_rupta_output, parse_saber_output, parse_wpa_output, OriginIndex,
+    ParsedFindings,
 };
 use svf_runner::{run_rupta, run_saber, run_wpa};
 
@@ -139,6 +140,15 @@ impl SvfWpaBackend {
         started: Instant,
     ) -> Result<DiagnosticReport, CoreError> {
         let merged_bc = bitcode_of(request, BackendKind::Wpa)?;
+
+        // Origin index for AE false-positive suppression: the module
+        // disassembly sits next to the analyzed bitcode. Missing
+        // disassembly disables suppression (conservative: report all).
+        let origin = merged_bc
+            .parent()
+            .map(|dir| dir.join("merged.ll"))
+            .and_then(|ll| OriginIndex::from_paths(&ll, &request.crate_root));
+
         let suite = run_wpa(merged_bc, request.timeout)?;
 
         // The wpa run itself reports stats; the ae run emits findings in
@@ -152,6 +162,7 @@ impl SvfWpaBackend {
                 stderr,
                 &request.crate_root,
                 &request.workspace_root,
+                origin.as_ref(),
             ));
         }
         Ok(build_report(

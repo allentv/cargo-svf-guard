@@ -11,7 +11,9 @@
 //!    diagnostics; every other case is expected to report at least one.
 //!
 //! The Markdown report carries no timestamps or durations: identical
-//! results always produce a byte-identical file.
+//! results always produce a byte-identical file. Cases execute in parallel
+//! across a bounded worker pool (they are fully isolated), then aggregate
+//! in sorted order — parallelism changes wall time, never output.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -92,20 +94,52 @@ pub fn run(args: BenchArgs) -> Result<i32> {
     let cases = discover_cases(&args.cases_dir)?;
     let analysis_timeout = Duration::from_secs(svf_guard_core::DEFAULT_TIMEOUT_SECS);
 
-    let mut results = Vec::with_capacity(cases.len());
-    for (name, case_dir) in cases {
-        let manifest = case_dir.join("Cargo.toml");
-        let check = cargo_condition(&manifest, "check", &[]);
-        let clippy = cargo_condition(&manifest, "clippy", &["--", "-D", "warnings"]);
-        let (svf, svf_outcome) = svf_condition(&manifest, analysis_timeout);
-        results.push(CaseResult {
-            name,
-            check,
-            clippy,
-            svf,
-            svf_outcome,
-        });
-    }
+    // Cases are fully isolated (each standalone crate owns its `target/`
+    // and `target/svf-cache/`, and none touch the registry), so they run
+    // in parallel across a bounded worker pool. Chunks preserve the sorted
+    // order and results are re-sorted by name before rendering, so the
+    // report is byte-identical to a sequential run.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, cases.len());
+    let chunk_size = cases.len().div_ceil(workers);
+    let mut results: Vec<CaseResult> = std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let chunk = chunk.to_vec();
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .map(|(name, case_dir)| {
+                            let manifest = case_dir.join("Cargo.toml");
+                            let check = cargo_condition(&manifest, "check", &[]);
+                            let clippy = cargo_condition(
+                                &manifest,
+                                "clippy",
+                                &["--", "-D", "warnings"],
+                            );
+                            let (svf, svf_outcome) =
+                                svf_condition(&manifest, analysis_timeout);
+                            CaseResult {
+                                name,
+                                check,
+                                clippy,
+                                svf,
+                                svf_outcome,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("benchmark worker panicked"))
+            .collect::<Vec<_>>()
+    });
+    results.sort_by(|left, right| left.name.cmp(&right.name));
 
     let held = results.iter().filter(|row| row.expectation_held()).count();
     let total = results.len();

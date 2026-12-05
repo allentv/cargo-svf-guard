@@ -18,3 +18,28 @@ run = "cargo clippy --workspace --all-targets -- -D warnings"
 [tasks.check]
 description = "test + lint"
 run = ["mise run test", "mise run lint"]
+
+[tasks.e2e]
+description = "Hermetic end-to-end verification: build the pinned image, run the 12-case bench gate, run the SVF-gated MCP test"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+
+# 1. Image build is content-addressed by this repo state (pinned SVF/LLVM/
+#    Z3/RUPTA/Rust versions inside the Dockerfile).
+docker build -t cargo-svf-guard:e2e .
+
+# 2. Benchmark gate: sorted case order, three conditions per case, byte-
+#    stable Markdown on stdout; exit code 0 iff every expectation holds
+#    (cases 01-10 flagged, cases 11-12 clean, check+clippy clean on all).
+docker run --rm cargo-svf-guard:e2e bench \
+    --cases-dir /benchmarks/cases --output /tmp/results.md > results.md
+echo "bench gate: PASS (results.md written)"
+
+# 3. The Docker-gated MCP happy-path test (verify_rust_crate on a real
+#    leak fixture through the full SVF pipeline).
+docker run --rm --entrypoint sh cargo-svf-guard:e2e -c \\
+    'cd /src/guard && cargo test -p svf-guard-cli --test mcp_integration -- --ignored'
+echo "mcp svf test: PASS"
+"""

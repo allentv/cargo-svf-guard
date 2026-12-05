@@ -3,7 +3,7 @@
 State file for humans and AI agents picking this repo up. Durable
 invariants and debug recipes live in [`AGENTS.md`](AGENTS.md); this file
 is regenerated at milestones. Last updated: **2026-12-06 (v1 milestone:
-all phases green)**.
+all phases green; OpenSpec scaffold)**.
 
 ## Status
 
@@ -46,6 +46,22 @@ is copied from the generated, gitignored `results.md`.
   pipeline; `svf-cache/cargo-target/` is stable across source edits.
 - Reproducer: `reproducers/svf_getObjectNode_thread_closure/` — the
   case_08 assertion was our rename arity collapse, not upstream SVF.
+
+## OpenSpec workflow (scaffolded 2026-12-06, `e4e309b`)
+
+- `openspec/config.yaml` holds project context + artifact rules; both are
+  injected into every artifact instruction. Health check after any edit:
+  `openspec context --json` must exit 0 with **no warnings** — quote rule
+  strings containing `: `, otherwise YAML parses them as mappings and the
+  CLI silently ignores the rules.
+- Policy: OpenSpec is for **new capabilities only** — no prose backfill
+  for shipped v1; main specs bootstrap via `openspec archive` + sync on
+  the first real change. Machine contracts (schemas, bench gate,
+  `AGENTS.md`) stay authoritative.
+- Verified end-to-end by dry run: `new change` → proposal → specs/design →
+  tasks → `validate` (plain and `--strict`) → `instructions apply`, all
+  exit 0 with dependency ordering enforced; change dir removed afterward,
+  tree clean. Next real change: `openspec new change "<name>"`.
 
 ## Open items (v1 follow-ups, none blocking)
 

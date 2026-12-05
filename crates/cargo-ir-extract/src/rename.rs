@@ -45,8 +45,31 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"@(_ZN5alloc5alloc6dealloc17h[0-9a-f]+)\b", "@free"),
         (r"@(_ZN5alloc5alloc7realloc17h[0-9a-f]+)\b", "@realloc"),
     ];
-    // Unmangled shims: allocator ABI symbols (`#[rustc_std_internal_symbol]`)
-    // and rustc's generated global-allocator hooks.
+    // v0-mangled `__rustc` shim-crate symbols — this is the shape rustc
+    // 1.9x actually emits for the allocator ABI (the shims live in the
+    // synthetic `__rustc` crate, so their paths read
+    // `_RNvCs<id>_7___rustc12___rust_alloc`, not the bare name):
+    //   12___rust_alloc / 19___rust_alloc_zeroed / 14___rust_dealloc /
+    //   16___rust_realloc and the `___rdl_*` global-allocator hooks.
+    // Zeroed forms are listed first so the shorter `___rust_alloc` rule
+    // never races them (`\b` already prevents it; ordering documents why).
+    let rustc_shims = [
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rust_alloc_zeroed)\b", "@malloc"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_alloc_zeroed)\b", "@malloc"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rust_alloc)\b", "@malloc"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rust_dealloc)\b", "@free"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rust_realloc)\b", "@realloc"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_alloc)\b", "@malloc"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_dealloc)\b", "@free"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_realloc)\b", "@realloc"),
+        // Pre-`box_new_uninit` toolchains route Box::new through
+        // `alloc::exchange_malloc` (legacy and v0 forms).
+        (r"@(_R[0-9A-Za-z_]*15exchange_malloc)\b", "@malloc"),
+        (r"@(_ZN5alloc15exchange_malloc17h[0-9a-f]+)\b", "@malloc"),
+    ];
+
+    // Bare unmangled shims: `#[rustc_std_internal_symbol]` exports seen
+    // when the symbols reach bitcode without the `__rustc` crate path.
     let shims = [
         (r"@__rust_alloc\b", "@malloc"),
         (r"@__rust_alloc_zeroed\b", "@malloc"),
@@ -61,6 +84,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
 
     v0.into_iter()
         .chain(legacy)
+        .chain(rustc_shims)
         .chain(shims)
         .map(|(pattern, replacement)| {
             (
@@ -168,6 +192,52 @@ call void @printf(ptr @.str)
         let (out, applied) = apply_rename_rules(ll);
         assert_eq!(out, ll, "no renames expected");
         assert!(applied.is_empty());
+    }
+
+    #[test]
+    fn renames_v0_rustc_shim_crate_symbols_observed_in_real_bitcode() {
+        // Verbatim symbols captured from rustc 1.98.1 output
+        // (`--emit=llvm-bc`, debug, on a Box-based crate).
+        let ll = r#"
+declare noalias ptr @_RNvCs1njKG4L9aB3_7___rustc12___rust_alloc(i64, i64 allocalign)
+declare void @_RNvCs1njKG4L9aB3_7___rustc14___rust_dealloc(ptr, i64, i64)
+declare ptr @_RNvCs1njKG4L9aB3_7___rustc19___rust_alloc_zeroed(i64, i64)
+@_RNvCs1njKG4L9aB3_7___rustc35___rust_no_alloc_shim_is_unstable_v2 = private unnamed_addr constant i8 0
+define internal { ptr, i64 } @alloc_impl_runtime(i64 %s, i64 %a, i1 zeroext %z) {
+  %5 = call ptr @_RNvCs1njKG4L9aB3_7___rustc12___rust_alloc(i64 %s, i64 %a)
+  call void @_RNvCs1njKG4L9aB3_7___rustc14___rust_dealloc(ptr %5, i64 %s, i64 %a)
+  ret { ptr, i64 } zeroinitializer
+}
+"#;
+        let (out, applied) = apply_rename_rules(ll);
+        assert!(out.contains("declare noalias ptr @malloc(i64, i64 allocalign)"));
+        assert!(out.contains("declare void @free(ptr, i64, i64)"));
+        assert!(out.contains("declare ptr @malloc(i64, i64)"), "zeroed form");
+        assert!(out.contains("call ptr @malloc(i64 %s, i64 %a)"));
+        assert!(out.contains("call void @free(ptr %5, i64 %s, i64 %a)"));
+        // The unstable-shim *flag* is a constant, not an allocator — its
+        // name merely shares the `___rustc` crate prefix.
+        assert!(
+            out.contains(
+                "@_RNvCs1njKG4L9aB3_7___rustc35___rust_no_alloc_shim_is_unstable_v2 = private"
+            ),
+            "flag constant must survive"
+        );
+        assert_eq!(applied.len(), 3, "deduped: {applied:?}");
+    }
+
+    #[test]
+    fn renames_rdl_global_allocator_hooks() {
+        let ll = r#"
+declare ptr @_RNvCs9x_7___rustc11___rdl_alloc(i64, i64)
+declare void @_RNvCs9x_7___rustc13___rdl_dealloc(ptr, i64, i64)
+declare ptr @_RNvCs9x_7___rustc16___rust_realloc(ptr, i64, i64, i64)
+"#;
+        let (out, _) = apply_rename_rules(ll);
+        assert!(out.contains("declare ptr @malloc(i64, i64)"));
+        assert!(out.contains("declare void @free(ptr, i64, i64)"));
+        assert!(out.contains("declare ptr @realloc(ptr, i64, i64, i64)"));
+        assert!(!out.contains("__rdl_"), "{out}");
     }
 
     #[test]

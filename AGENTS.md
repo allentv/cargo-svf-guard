@@ -47,9 +47,15 @@ Exit codes: `0` = no diagnostics, `1` = at least one error diagnostic,
    the first. `run_saber` performs three separate runs.
 3. **The rename pass is load-bearing.** SABER classifies alloc/free sites
    by *exact callee name* (`SaberCheckerAPI` map: `malloc`, `free`, …).
-   Rust symbols (v0 mangled `_R…5alloc5alloc5alloc`, legacy `_ZN…17h…`,
-   and `__rust_*`/`__rdl_*`/`exchange_malloc` shims) are rewritten to those
-   names at the `.ll` level by `cargo-ir-extract::apply_rename_rules`.
+   Rust symbols are rewritten to those names at the `.ll` level by
+   `cargo-ir-extract::apply_rename_rules`. Verified real-world shapes on
+   rustc 1.98.1: the allocator ABI reaches bitcode as **v0-mangled `__rustc`
+   shim-crate symbols** (`_RNvCs<id>_7___rustc12___rust_alloc`,
+   `…14___rust_dealloc`, `…19___rust_alloc_zeroed`, plus `___rdl_*` hooks),
+   alongside v0 `…5alloc5alloc5alloc` paths, legacy `_ZN…17h…` names, and
+   bare `__rust_*` forms. Any of these going unmatched makes SABER report
+   *nothing at all* (no classified sources/sinks) — the silent-failure mode
+   the rename tests guard against.
    SVF's extapi merge keeps application-side declarations (matching by name
    with annotations), so signatures don't have to match. Removing or
    weakening this silently disables all leak/double-free detection — its

@@ -108,6 +108,11 @@ pub fn run_wpa(merged_bc: &Path, timeout: Duration) -> Result<WpaSuite, CoreErro
     // `-ae-fun-entry=no-main`: analyze from every no-external-caller SCC
     // instead of requiring `main` — benchmark cases (and most crates under
     // check) are libraries whose roots are their public functions.
+    //
+    // Widening knobs were measured and rejected: `-widen-delay=2` (the
+    // real flag name; `-widening-delay` is unknown to `ae`) speeds case_11
+    // up by ~2 s but pushes case_08's `ae` from 20.4 s to 30.7 s — over
+    // the suite's 30 s per-backend ceiling — so the default wins.
     let ae = ensure_success(
         run_capture(
             AE_BIN,

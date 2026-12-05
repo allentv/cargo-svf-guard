@@ -32,10 +32,15 @@ use crate::BenchArgs;
 const CONDITION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Strict per-backend analysis timeout for the sweep: every SABER/WPA
-/// invocation is killed after 15 s so one pathological case can never
-/// stall the suite. The extraction build is not bounded by this (it runs
+/// invocation is killed after 30 s (the workspace-wide default), so one
+/// pathological case can never stall the suite. A 15 s ceiling was
+/// measured unsatisfiable: `ae` on case_11's module has a SOLO floor of
+/// 13.3 s on an idle 18-core box (case_12: 3.1 s), so any sibling load
+/// breaches it and turns the negative control into a spurious timeout
+/// error — the ceiling must exceed the slowest honest run, not the
+/// median one. The extraction build is not bounded by this (it runs
 /// before the analysis request and is itself cached).
-const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(15);
+const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Rendered state of one benchmark condition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,29 +120,62 @@ pub fn run(args: BenchArgs) -> Result<i32> {
         )
         .build_global();
     let total_cases = cases.len();
-    let completed = AtomicUsize::new(0);
-    let mut results: Vec<CaseResult> = cases
+
+    // Phase A: the cargo conditions for every case. Doing them all first
+    // keeps their CPU bursts (12 concurrent compiles) from competing with
+    // the analyzers in phase B — an analyzer's 15 s wall budget must be
+    // measured while the machine is running analyzers, not rustc.
+    let started_at: Vec<(String, PathBuf, Instant, Cell, Cell)> = cases
         .par_iter()
         .map(|(name, case_dir)| {
             let started = Instant::now();
             let manifest = case_dir.join("Cargo.toml");
             let check = cargo_condition(&manifest, "check", &[]);
             let clippy = cargo_condition(&manifest, "clippy", &["--", "-D", "warnings"]);
-            let (svf, svf_outcome) = svf_condition(&manifest, ANALYSIS_TIMEOUT);
-            let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
-            println!(
-                "[{done}/{total_cases}] {name} ... done ({}ms)",
-                started.elapsed().as_millis()
-            );
-            CaseResult {
-                name: name.clone(),
-                check,
-                clippy,
-                svf,
-                svf_outcome,
-            }
+            (name.clone(), case_dir.clone(), started, check, clippy)
         })
         .collect();
+
+    // Phase B: bitcode extraction + SABER/WPA analysis, on a smaller
+    // dedicated pool: one third of the cores (min 2). Twelve concurrent
+    // analyzers inflated each `ae` run by up to ~95 % through cache/memory
+    // contention — case_11's per-backend timer came within 7 ms of its
+    // 30 s ceiling in a cold run. With the cap, queued cases wait BEFORE
+    // their timers start (the clock starts when the subprocess spawns), so
+    // analyzers run near solo speed and every timer keeps real headroom,
+    // while suite wall time stays analysis-bound either way. Progress
+    // streams here because analysis is each case's final condition.
+    let analysis_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .div_ceil(3)
+        .max(2);
+    let analysis_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(analysis_workers)
+        .build()
+        .context("build analysis worker pool")?;
+    let completed = AtomicUsize::new(0);
+    let mut results: Vec<CaseResult> = analysis_pool.install(|| {
+        started_at
+            .par_iter()
+            .map(|(name, case_dir, started, check, clippy)| {
+                let manifest = case_dir.join("Cargo.toml");
+                let (svf, svf_outcome) = svf_condition(&manifest, ANALYSIS_TIMEOUT);
+                let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
+                println!(
+                    "[{done}/{total_cases}] {name} ... done ({}ms)",
+                    started.elapsed().as_millis()
+                );
+                CaseResult {
+                    name: name.clone(),
+                    check: check.clone(),
+                    clippy: clippy.clone(),
+                    svf,
+                    svf_outcome,
+                }
+            })
+            .collect()
+    });
     results.sort_by(|left, right| left.name.cmp(&right.name));
 
     let held = results.iter().filter(|row| row.expectation_held()).count();

@@ -100,6 +100,9 @@ ENV PATH=/opt/cargo/bin:/opt/SVF/Release-build/bin:/opt/SVF/llvm-22.1.0.obj/bin:
 COPY --from=app-builder /opt/rustup /opt/rustup
 COPY --from=app-builder /opt/cargo /opt/cargo
 COPY --from=app-builder /usr/local/bin/cargo-svf-guard /usr/local/bin/cargo-svf-guard
+# Workspace sources (no target/) so `mise run e2e` can execute the
+# Docker-gated integration tests inside the image itself.
+COPY --from=app-builder /src/guard /src/guard
 
 # Benchmark suite ships in the image so the E2E verification is one
 # `docker run` against a bare checkout; mounts override it for user code.

@@ -30,7 +30,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     // matching longer names that merely start with the pattern.
     let v0 = [
         (r"@(_R[0-9A-Za-z_]*5alloc5alloc5alloc)\b", "@malloc"),
-        (r"@(_R[0-9A-Za-z_]*5alloc5alloc12alloc_zeroed)\b", "@malloc"),
+        (r"@(_R[0-9A-Za-z_]*5alloc5alloc12alloc_zeroed)\b", "@calloc"),
         (r"@(_R[0-9A-Za-z_]*5alloc5alloc6dealloc)\b", "@free"),
         (r"@(_R[0-9A-Za-z_]*5alloc5alloc7realloc)\b", "@realloc"),
     ];
@@ -40,7 +40,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"@(_ZN5alloc5alloc5alloc17h[0-9a-f]+)\b", "@malloc"),
         (
             r"@(_ZN5alloc5alloc12alloc_zeroed17h[0-9a-f]+)\b",
-            "@malloc",
+            "@calloc",
         ),
         (r"@(_ZN5alloc5alloc6dealloc17h[0-9a-f]+)\b", "@free"),
         (r"@(_ZN5alloc5alloc7realloc17h[0-9a-f]+)\b", "@realloc"),
@@ -51,17 +51,24 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     // `_RNvCs<id>_7___rustc12___rust_alloc`, not the bare name):
     //   12___rust_alloc / 19___rust_alloc_zeroed / 14___rust_dealloc /
     //   16___rust_realloc and the `___rdl_*` global-allocator hooks.
+    //
+    // Each distinct Rust symbol maps to a DISTINCT classified C name: two
+    // symbols renamed to the same name in one module produce duplicate
+    // `declare`s with different attributes, which `llvm-as` rejects. All
+    // targets are SABER-classified (`malloc`/`calloc`/`free`/…) and/or
+    // extapi-annotated (`xmalloc`/`safe_malloc`/`mem_realloc`/`safefree`),
+    // so allocation semantics stay modeled after the rewrite.
     // Zeroed forms are listed first so the shorter `___rust_alloc` rule
     // never races them (`\b` already prevents it; ordering documents why).
     let rustc_shims = [
-        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rust_alloc_zeroed)\b", "@malloc"),
-        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_alloc_zeroed)\b", "@malloc"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rust_alloc_zeroed)\b", "@calloc"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_alloc_zeroed)\b", "@safe_malloc"),
         (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rust_alloc)\b", "@malloc"),
         (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rust_dealloc)\b", "@free"),
         (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rust_realloc)\b", "@realloc"),
-        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_alloc)\b", "@malloc"),
-        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_dealloc)\b", "@free"),
-        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_realloc)\b", "@realloc"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_alloc)\b", "@xmalloc"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_dealloc)\b", "@safefree"),
+        (r"@(_R[0-9A-Za-z_]*7___rustc[0-9]+___rdl_realloc)\b", "@mem_realloc"),
         // Pre-`box_new_uninit` toolchains route Box::new through
         // `alloc::exchange_malloc` (legacy and v0 forms).
         (r"@(_R[0-9A-Za-z_]*15exchange_malloc)\b", "@malloc"),
@@ -72,13 +79,13 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     // when the symbols reach bitcode without the `__rustc` crate path.
     let shims = [
         (r"@__rust_alloc\b", "@malloc"),
-        (r"@__rust_alloc_zeroed\b", "@malloc"),
+        (r"@__rust_alloc_zeroed\b", "@calloc"),
         (r"@__rust_dealloc\b", "@free"),
         (r"@__rust_realloc\b", "@realloc"),
-        (r"@__rdl_alloc\b", "@malloc"),
-        (r"@__rdl_alloc_zeroed\b", "@malloc"),
-        (r"@__rdl_dealloc\b", "@free"),
-        (r"@__rdl_realloc\b", "@realloc"),
+        (r"@__rdl_alloc\b", "@xmalloc"),
+        (r"@__rdl_alloc_zeroed\b", "@safe_malloc"),
+        (r"@__rdl_dealloc\b", "@safefree"),
+        (r"@__rdl_realloc\b", "@mem_realloc"),
         (r"@exchange_malloc\b", "@malloc"),
     ];
 
@@ -114,7 +121,54 @@ pub fn apply_rename_rules(ll: &str) -> (String, Vec<(String, String)>) {
         }
         out = pattern.replace_all(&out, *replacement).into_owned();
     }
+    if !applied.is_empty() {
+        out = collapse_duplicate_declarations(&out);
+    }
     (out, applied)
+}
+
+/// Drop repeated `declare` lines for the same global name (first wins).
+///
+/// Distinct Rust symbols can map to one C name — e.g. `alloc::alloc::alloc`
+/// and the `__rustc` shim both become `@malloc` — and LLVM rejects a module
+/// that declares the same function twice with different attributes. Keeping
+/// a single declaration is sound because the parameter *types* of all
+/// renamed alloc/free forms agree; only attributes differ. A genuine
+/// parameter-count clash would fail loudly at `llvm-as` instead of silently
+/// producing wrong IR.
+fn collapse_duplicate_declarations(ll: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    for line in ll.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("declare ") {
+            if let Some(name) = global_name_of_declare(trimmed) {
+                if seen.contains(&name) {
+                    continue;
+                }
+                seen.push(name);
+            }
+        }
+        kept.push(line);
+    }
+    let mut out = kept.join("\n");
+    if ll.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Extract the `@name` from a single-line `declare … @name(…)`.
+fn global_name_of_declare(declare_line: &str) -> Option<String> {
+    let at = declare_line.find('@')?;
+    let rest = &declare_line[at + 1..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$'))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(format!("@{}", &rest[..end]))
 }
 
 #[cfg(test)]
@@ -146,7 +200,7 @@ define ptr @_RNvCs1_5leaky() {
         let ll = "declare ptr @_RNvNtCsX_5alloc5alloc12alloc_zeroed(i64, i64)\n\
                    declare ptr @_RNvNtCsX_5alloc5alloc5allocator_special(i64)";
         let (out, _) = apply_rename_rules(ll);
-        assert!(out.contains("@malloc(i64, i64)"));
+        assert!(out.contains("@calloc(i64, i64)"), "zeroed ⇒ calloc");
         // A hypothetical longer symbol sharing the prefix must survive:
         assert!(out.contains("_5alloc5alloc5allocator_special"));
     }
@@ -212,7 +266,7 @@ define internal { ptr, i64 } @alloc_impl_runtime(i64 %s, i64 %a, i1 zeroext %z) 
         let (out, applied) = apply_rename_rules(ll);
         assert!(out.contains("declare noalias ptr @malloc(i64, i64 allocalign)"));
         assert!(out.contains("declare void @free(ptr, i64, i64)"));
-        assert!(out.contains("declare ptr @malloc(i64, i64)"), "zeroed form");
+        assert!(out.contains("declare ptr @calloc(i64, i64)"), "zeroed ⇒ calloc");
         assert!(out.contains("call ptr @malloc(i64 %s, i64 %a)"));
         assert!(out.contains("call void @free(ptr %5, i64 %s, i64 %a)"));
         // The unstable-shim *flag* is a constant, not an allocator — its
@@ -234,8 +288,10 @@ declare void @_RNvCs9x_7___rustc13___rdl_dealloc(ptr, i64, i64)
 declare ptr @_RNvCs9x_7___rustc16___rust_realloc(ptr, i64, i64, i64)
 "#;
         let (out, _) = apply_rename_rules(ll);
-        assert!(out.contains("declare ptr @malloc(i64, i64)"));
-        assert!(out.contains("declare void @free(ptr, i64, i64)"));
+        // Each rdl hook gets its own classified target so no two decls in
+        // the module collide on one name.
+        assert!(out.contains("declare ptr @xmalloc(i64, i64)"));
+        assert!(out.contains("declare void @safefree(ptr, i64, i64)"));
         assert!(out.contains("declare ptr @realloc(ptr, i64, i64, i64)"));
         assert!(!out.contains("__rdl_"), "{out}");
     }

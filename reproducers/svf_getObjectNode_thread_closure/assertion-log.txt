@@ -1,0 +1,2 @@
+saber: /opt/SVF/svf-llvm/lib/LLVMModule.cpp:1098: SVF::NodeID SVF::LLVMModuleSet::getObjectNode(const SVF::Value*): Assertion `iter!=objSymMap.end() && "obj sym not found"' failed.
+Aborted (core dumped)

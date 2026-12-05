@@ -83,6 +83,15 @@ pub fn run(args: CheckArgs) -> Result<i32> {
 }
 
 fn print_human(report: &DiagnosticReport) {
+    if let Some(status) = &report.status {
+        // Infrastructure class: the analysis itself did not complete
+        // (exit code 2 — never rendered as "no issues found").
+        println!(
+            "cargo-svf-guard: {} [{}]: analysis status: {status} ({} ms)",
+            report.crate_name, report.backend, report.elapsed_ms
+        );
+        return;
+    }
     if report.diagnostics.is_empty() {
         println!(
             "cargo-svf-guard: {} [{}]: no issues found ({} ms)",

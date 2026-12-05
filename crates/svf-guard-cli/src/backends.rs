@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use svf_guard_core::{
     AnalysisRequest, AnalysisTarget, AnalyzerBackend, BackendKind, CoreError, DiagnosticReport,
+    STATUS_UPSTREAM_SVF_ASSERTION,
 };
 
 use diag_translator::{
@@ -42,6 +43,34 @@ fn bitcode_of(request: &AnalysisRequest, backend: BackendKind) -> Result<&Path, 
     }
 }
 
+/// True when a tool failure is an internal C++ assertion abort rather
+/// than a usage/infra problem we should surface as a hard error.
+fn is_upstream_assertion(stderr: &str) -> bool {
+    stderr.contains("Assertion ") || stderr.contains("assertion failed")
+}
+
+/// Convert an assertion abort into a structured
+/// [`STATUS_UPSTREAM_SVF_ASSERTION`] report (schema 1.1.0): the analysis
+/// could not complete faithfully — recorded, never a pass, never a panic.
+/// Every other error propagates unchanged.
+fn upstream_status_or_propagate(
+    request: &AnalysisRequest,
+    backend: &'static str,
+    started: Instant,
+    result: Result<DiagnosticReport, CoreError>,
+) -> Result<DiagnosticReport, CoreError> {
+    match result {
+        Err(CoreError::ToolFailed { stderr, .. }) if is_upstream_assertion(&stderr) => {
+            let mut report = DiagnosticReport::new(&request.crate_name, backend);
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            report.status = Some(STATUS_UPSTREAM_SVF_ASSERTION.to_string());
+            report.recompute_passed();
+            Ok(report)
+        }
+        other => other,
+    }
+}
+
 fn crate_dir_of(request: &AnalysisRequest, backend: BackendKind) -> Result<&Path, CoreError> {
     match &request.target {
         AnalysisTarget::Crate { manifest_path } => manifest_path
@@ -61,6 +90,16 @@ impl AnalyzerBackend for SvfSaberBackend {
 
     fn analyze(&self, request: &AnalysisRequest) -> Result<DiagnosticReport, CoreError> {
         let started = Instant::now();
+        upstream_status_or_propagate(request, "saber", started, self.run(request, started))
+    }
+}
+
+impl SvfSaberBackend {
+    fn run(
+        &self,
+        request: &AnalysisRequest,
+        started: Instant,
+    ) -> Result<DiagnosticReport, CoreError> {
         let merged_bc = bitcode_of(request, BackendKind::Saber)?;
         let runs = run_saber(merged_bc, request.timeout)?;
 
@@ -89,6 +128,16 @@ impl AnalyzerBackend for SvfWpaBackend {
 
     fn analyze(&self, request: &AnalysisRequest) -> Result<DiagnosticReport, CoreError> {
         let started = Instant::now();
+        upstream_status_or_propagate(request, "wpa", started, self.run(request, started))
+    }
+}
+
+impl SvfWpaBackend {
+    fn run(
+        &self,
+        request: &AnalysisRequest,
+        started: Instant,
+    ) -> Result<DiagnosticReport, CoreError> {
         let merged_bc = bitcode_of(request, BackendKind::Wpa)?;
         let suite = run_wpa(merged_bc, request.timeout)?;
 
@@ -121,6 +170,16 @@ impl AnalyzerBackend for RuptaBackend {
 
     fn analyze(&self, request: &AnalysisRequest) -> Result<DiagnosticReport, CoreError> {
         let started = Instant::now();
+        upstream_status_or_propagate(request, "rupta", started, self.run(request, started))
+    }
+}
+
+impl RuptaBackend {
+    fn run(
+        &self,
+        request: &AnalysisRequest,
+        started: Instant,
+    ) -> Result<DiagnosticReport, CoreError> {
         let crate_dir = crate_dir_of(request, BackendKind::Rupta)?;
         let entry_func = request.entry_func.clone().unwrap_or_else(|| "main".to_string());
 

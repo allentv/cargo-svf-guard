@@ -19,5 +19,5 @@ pub use backend::{
 pub use error::CoreError;
 pub use schema::{
     DiagnosticReport, SvfDiagnostic, SourceSpan, ValueFlowStep, SCHEMA_VERSION, SEVERITY_ERROR,
-    SEVERITY_WARNING,
+    SEVERITY_WARNING, STATUS_UPSTREAM_SVF_ASSERTION,
 };

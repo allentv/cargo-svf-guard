@@ -8,7 +8,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Schema version of the `DiagnosticReport` wire format.
-pub const SCHEMA_VERSION: &str = "1.0.0";
+/// History: 1.1.0 added the optional `status` field (infrastructure
+/// failures such as upstream analyzer assertions); 1.0.0 is the original.
+pub const SCHEMA_VERSION: &str = "1.1.0";
 
 /// Severity carried by [`SvfDiagnostic::severity`].
 pub const SEVERITY_ERROR: &str = "error";
@@ -73,6 +75,11 @@ impl SvfDiagnostic {
     }
 }
 
+/// `DiagnosticReport::status` value: an SVF tool aborted on an internal
+/// C++ assertion instead of producing a report. This is an infrastructure
+/// condition (exit code 2), never a pass — and never a silent skip.
+pub const STATUS_UPSTREAM_SVF_ASSERTION: &str = "upstream_svf_assertion";
+
 /// Top-level report produced by one `cargo-svf-guard check` run.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticReport {
@@ -82,6 +89,12 @@ pub struct DiagnosticReport {
     /// `true` iff no error-severity diagnostic was found.
     pub passed: bool,
     pub diagnostics: Vec<SvfDiagnostic>,
+    /// Present only when the analysis could not complete faithfully —
+    /// currently [`STATUS_UPSTREAM_SVF_ASSERTION`] when an SVF tool aborts
+    /// on an internal assertion. Omitted from the wire when `None`
+    /// (additive schema change; schema 1.1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 impl DiagnosticReport {
@@ -92,6 +105,7 @@ impl DiagnosticReport {
             elapsed_ms: 0,
             passed: true,
             diagnostics: Vec::new(),
+            status: None,
         }
     }
 
@@ -100,16 +114,23 @@ impl DiagnosticReport {
     }
 
     /// Process exit code contract: `0` when there are no diagnostics, `1`
-    /// when at least one error-severity diagnostic is present, `0` if the
-    /// report contains only warnings.
+    /// when at least one error-severity diagnostic is present, `2` when the
+    /// analysis itself failed ([`Self::status`] set — infrastructure class,
+    /// same as a missing binary or timeout).
     pub fn exit_code(&self) -> i32 {
-        if self.has_errors() { 1 } else { 0 }
+        if self.status.is_some() {
+            2
+        } else if self.has_errors() {
+            1
+        } else {
+            0
+        }
     }
 
-    /// Recompute [`Self::passed`] from the current diagnostics. Call after
-    /// mutating `diagnostics` so the two fields never disagree.
+    /// Recompute [`Self::passed`] from the current diagnostics and status.
+    /// Call after mutating either so the fields never disagree.
     pub fn recompute_passed(&mut self) {
-        self.passed = !self.has_errors();
+        self.passed = self.status.is_none() && !self.has_errors();
     }
 }
 
@@ -191,6 +212,23 @@ mod tests {
         ] {
             assert!(json.contains(key), "missing wire field {key:?} in {json}");
         }
+    }
+
+    #[test]
+    fn upstream_assertion_status_is_exit_two_never_a_pass() {
+        let mut report = DiagnosticReport::new("case_08_send_sync_raw_wrapper", "saber");
+        report.status = Some(STATUS_UPSTREAM_SVF_ASSERTION.to_string());
+        report.recompute_passed();
+        assert!(!report.passed, "a tool crash is never a pass");
+        assert_eq!(report.exit_code(), 2, "infrastructure class, not 0/1");
+        // Wire contract: status is omitted when absent.
+        let clean = DiagnosticReport::new("case_11", "saber");
+        let json = serde_json::to_string(&clean).unwrap();
+        assert!(!json.contains("status"), "absent when None: {json}");
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("upstream_svf_assertion"));
+        let back: DiagnosticReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, report);
     }
 
     #[test]

@@ -130,6 +130,7 @@ pub fn normalize_span(
     if normalized.is_empty()
         || normalized.starts_with("library/")
         || normalized.starts_with("rustc/")
+        || normalized.starts_with("rustlib/")
     {
         return None;
     }
@@ -234,6 +235,7 @@ mod tests {
             "library/alloc/src/vec/mod.rs",
             "/rustc/abc123/library/std/src/lib.rs",
             "/usr/src/rust/library/core/src/lib.rs",
+            "rustlib/x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/lib.rs",
         ] {
             let parsed = ParsedLocation {
                 file: Some(file.into()),

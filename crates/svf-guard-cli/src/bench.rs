@@ -201,29 +201,57 @@ fn cargo_condition(manifest: &Path, subcommand: &str, extra: &[&str]) -> Cell {
     }
 }
 
-/// Condition 3: in-process SABER analysis. An `Err` (missing SVF binaries,
-/// broken IR, …) is recorded as a failed condition — never a panic.
+/// Condition 3: in-process analysis across BOTH bitcode backends — SABER
+/// (`-leak` / `-dfree` / `-fileck`) and the WPA suite (`wpa -ander` plus
+/// the AE null-deref / buffer-overflow detectors). A finding from either
+/// engine flags the case; an engine failure (missing binary, analyzer
+/// crash) with no finding is recorded as an error — never a panic.
 fn svf_condition(manifest: &Path, timeout: Duration) -> (Cell, SvfOutcome) {
-    match analyze_crate(manifest, BackendKind::Saber, timeout) {
-        Ok(report) if report.passed => (Cell::Pass, SvfOutcome::Clean),
-        Ok(report) => {
-            let rule_ids: BTreeSet<&str> = report
-                .diagnostics
-                .iter()
-                .map(|diag| diag.rule_id.as_str())
-                .collect();
-            let listed = rule_ids.into_iter().collect::<Vec<_>>().join(", ");
-            let count = report.diagnostics.len();
-            (
-                Cell::Fail(format!("{count} diagnostics: {listed}")),
-                SvfOutcome::Flagged,
-            )
+    let mut error_count = 0usize;
+    let mut rule_ids: BTreeSet<String> = BTreeSet::new();
+    let mut flagged = false;
+    let mut errors_seen = false;
+    let mut first_error = None;
+    let mut status_seen: Option<String> = None;
+
+    for backend in [BackendKind::Saber, BackendKind::Wpa] {
+        match analyze_crate(manifest, backend, timeout) {
+            Ok(report) => {
+                for diag in report.diagnostics.iter().filter(|d| d.is_error()) {
+                    flagged = true;
+                    error_count += 1;
+                    rule_ids.insert(diag.rule_id.clone());
+                }
+                // `status` = analysis could not complete faithfully
+                // (e.g. upstream_svf_assertion) — recorded, never a pass.
+                if status_seen.is_none() {
+                    status_seen = report.status;
+                }
+            }
+            Err(err) => {
+                errors_seen = true;
+                if first_error.is_none() {
+                    first_error = Some(format!("{backend}: {err:#}"));
+                }
+            }
         }
-        Err(err) => (
-            Cell::Error(first_line(&format!("{err:#}"))),
-            SvfOutcome::Unavailable,
-        ),
     }
+
+    if flagged {
+        let listed = rule_ids.into_iter().collect::<Vec<_>>().join(", ");
+        return (
+            Cell::Fail(format!("{error_count} diagnostics: {listed}")),
+            SvfOutcome::Flagged,
+        );
+    }
+    if let Some(status) = status_seen {
+        return (Cell::Error(status), SvfOutcome::Unavailable);
+    }
+    if errors_seen {
+        let text = first_error.unwrap_or_else(|| "analysis failed".to_string());
+        return (Cell::Error(first_line(&text)), SvfOutcome::Unavailable);
+    }
+    (Cell::Pass, SvfOutcome::Clean)
 }
 
 /// Deterministic Markdown report: header, table, summary. Contains no
@@ -240,7 +268,8 @@ fn render_markdown(results: &[CaseResult], held: usize, total: usize) -> String 
          expected to exit 0.\n",
     );
     out.push_str(
-        "3. In-process cargo-svf-guard SABER analysis — a case whose name contains \
+        "3. In-process cargo-svf-guard analysis (SABER leak/double-free/fileck + \
+         WPA/AE null-deref/overflow suites) — a case whose name contains \
          `safe` is expected to report zero error diagnostics; every other case is \
          expected to report at least one error diagnostic.\n\n",
     );

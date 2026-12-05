@@ -1,0 +1,30 @@
+schema: spec-driven
+
+# Project context shown to AI when creating OpenSpec artifacts.
+context: |
+  Tech stack: Rust edition 2024 (6-crate workspace); Docker-pinned LLVM 22.1 / SVF / RUPTA toolchain
+  Architecture: cargo-svf-guard — deterministic SVF/RUPTA static-analysis bridge for Rust
+  Surfaces: CLI (rustc-style JSON, exit 0/1/2), MCP server, 12-case benchmark gate (mise run e2e)
+
+  Machine contracts are authoritative — never duplicated as prose specs:
+    - schemas/*.json: DiagnosticReport contract (rule ids, status field), semver'd
+    - benchmarks/ + bench gate: executable expectations (currently 12/12)
+    - AGENTS.md: invariants + debugging recipes; README: detector matrix + limitations
+
+  Determinism is the core invariant: exit codes + parsed diagnostics only,
+  no stochastic oracles, results.md byte-stable (no timestamps/durations).
+
+  Workflow: OpenSpec for NEW capabilities only. v1 is shipped — do not backfill
+  specs for implemented phases; main specs bootstrap via archive + sync on the
+  first real change.
+
+  Code conventions: #![forbid(unsafe_code)] in all workspace crates;
+  cargo test --workspace green and clippy -D warnings clean before landing.
+
+# Per-artifact rules (optional)
+rules:
+  proposal:
+    - "Name the machine contract affected: schema (with version bump), bench gate expectations, or CLI/MCP surface"
+    - "State why the change stays deterministic — no new oracles, no timestamp-dependent output"
+  tasks:
+    - "Each task must be verifiable with cargo test, clippy -D warnings, or mise run e2e"

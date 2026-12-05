@@ -254,6 +254,24 @@ toolchain our image builds it with; LLVM 22.1.0 matches the
 `SVF-tools/Teaching-Software-Verification` lab default
 (`env.sh`: `LLVM_VERSION:-22.1.0`).
 
+## OpenSpec
+
+New capability changes are planned with
+[OpenSpec](https://github.com/allentv/openspec): project context and artifact
+rules live in [`openspec/config.yaml`](openspec/config.yaml).
+
+```sh
+openspec new change "<name>"        # scaffold: proposal → specs → design → tasks
+openspec status --change <name>     # next artifact to write
+openspec list                       # open changes
+```
+
+The authoritative contracts stay machine-enforced — versioned schemas in
+`schemas/`, the 12-case benchmark gate, and the invariants in `AGENTS.md`.
+Prose specs bootstrap only when behavior grows (on `openspec archive` + sync);
+v1 is fully specified by the executable gate, so shipped behavior is never
+backfilled as prose.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

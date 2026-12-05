@@ -60,18 +60,27 @@ Exit codes: `0` = no diagnostics, `1` = at least one error diagnostic,
    with annotations), so signatures don't have to match. Removing or
    weakening this silently disables all leak/double-free detection — its
    tests are the guardrail.
-4. **Span policy: in-crate only.** Findings whose locations all resolve
-   outside the analyzed crate (`library/…`, `/rustc/…`, absolute sysroot
-   paths, `..` escapes) are dropped. This is what keeps the negative
+4. **Span policy: in-crate only, SABER-class exception.** Findings whose
+   locations all resolve outside the analyzed crate (`library/…`,
+   `/rustc/…`, absolute sysroot paths, `..` escapes) are dropped — except
+   SABER source-sink rules (`UAF/LEAK/DBL-FREE/FILE`), which are never
+   filtered: they are kept with `primary_span: null` instead (a true leak
+   whose only printed location is the inlined std allocator frame is
+   still the crate's bug; the MCP box-leak fixture is exactly that shape).
+   AE rules keep the strict drop — this is what keeps the negative
    controls (`case_11`, `case_12`) at zero diagnostics. Precision over
    recall: never "fix" a negative-control failure by loosening this filter
    without evidence the finding is genuinely in-crate.
 5. **Timeouts are errors, never partial passes** (`CoreError::Timeout`).
    A missing binary is `ToolMissing`, not an empty report.
-6. **Cache correctness**: key = sha256(`Cargo.lock` ‖ `rustc -vV` ‖ extraction
-   flags); artifacts under `target/svf-cache/<key>/` with a
-   `link-manifest.json` (input paths + mtimes) gating relink. The private
-   `cargo-target/` prevents flag thrash against the user's own builds.
+6. **Cache correctness**: key = sha256(`Cargo.lock` ‖ `Cargo.toml` ‖ every
+   local package's `.rs` sources ‖ `rustc -vV` ‖ extraction flags); when
+   `target/svf-cache/<key>/merged.svf.bc` + `merged.ll` + `link-manifest.json`
+   exist the whole pipeline is skipped (no cargo build, no relink). On a miss
+   the build reuses the STABLE `target/svf-cache/cargo-target/` — deliberately
+   outside the key so source edits keep incremental dependency builds (cargo's
+   fingerprints own recompilation). The private target dir also prevents flag
+   thrash against the user's own builds.
 7. **Deterministic output**: sorted inputs (`llvm-link` order), fixed argv,
    no timestamps in reports (`elapsed_ms` is the only measured value), no
    locale-dependent parsing.
@@ -134,9 +143,32 @@ Exit codes: `0` = no diagnostics, `1` = at least one error diagnostic,
   library crates (`main/svf.main not found`); the pinned commit's OptionMap
   offers `-ae-fun-entry=no-main` = "analyze from every no-external-caller
   SCC" — the correct mode for libs; wired into `run_wpa`'s AE invocation.
+- **Bench analyzer timeouts** — `ae` on case_11 has a **13.3 s solo floor**
+  on an idle 18-core box (case_12: 3.1 s), so the original 15 s per-backend
+  ceiling is unsatisfiable; the suite uses 30 s. Two structural mitigations
+  keep analyzers near solo speed: the sweep is two-phase (all cargo
+  check/clippy first, all analysis second) and phase B runs on a bounded
+  pool of `max(2, cores/3)` — queued cases wait *before* their subprocess
+  timers start, so queueing never eats the budget. 12-way analyzer
+  concurrency inflates `ae` by up to ~95 %; symptoms: a control case cell
+  reading `timed out after Ns`, worst-case cases drifting to the ceiling.
+- **`ae` widening knobs** — the flag is `-widen-delay` (see `ae -help`);
+  `-widening-delay` is rejected with `Unknown option`. `-widen-delay=2` was
+  measured and REJECTED: case_11 13.8 → 11.5 s but case_08 20.4 → 30.7 s —
+  over the ceiling. Don't re-add it without re-measuring BOTH slow cases.
+- **Origin suppression (why controls are clean)** — `diag-translator/
+  origin.rs` classifies `!DILocation` sites from `merged.ll` + crate source
+  and drops only AE-origin `SVF-NULL-DEREF-005`/`SVF-BUF-007` findings with
+  provably non-null provenance; SABER findings are never filtered and
+  unclassifiable sites always report. If a control regresses, diff the
+  finding's span against the four rules in `origin.rs` — do NOT loosen the
+  span policy in `check.rs`.
 - **Host vs container**: hosts have no LLVM/SVF by design — all real-tool
   verification runs through the image; host tests stub LLVM tools with
-  shell scripts (`extraction.rs`).
+  shell scripts (`extraction.rs`). Image layout quirk: `benchmarks/` lands
+  at `/benchmarks` (the `COPY` runs before `WORKDIR /work`), which is why
+  `mise run e2e` uses the absolute `--cases-dir /benchmarks/cases`;
+  workspace sources for the gated MCP test live at `/src/guard`.
 - **Result rendering contract**: bench tables must stay byte-stable (no
   timestamps/durations anywhere); parallel execution aggregates sorted by
   case name before render.

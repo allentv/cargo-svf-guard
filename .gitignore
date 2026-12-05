@@ -1,0 +1,5 @@
+/target
+**/*.rs.bk
+/results.md
+benchmarks/cases/*/target/
+benchmarks/cases/*/Cargo.lock

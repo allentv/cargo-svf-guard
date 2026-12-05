@@ -1,0 +1,17 @@
+[package]
+name = "svf-runner"
+description = "Deterministic subprocess runner for SVF (saber/wpa) and RUPTA with timeouts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+svf-guard-core = { workspace = true }
+thiserror = { workspace = true }
+wait-timeout = { workspace = true }
+
+[lints]
+workspace = true

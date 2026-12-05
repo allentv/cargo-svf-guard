@@ -1,0 +1,115 @@
+# AGENTS.md — working agreement for AI coding agents
+
+Reference for agents contributing to `cargo-svf-guard`. Read this before
+editing; it captures decisions and upstream facts that are not obvious from
+the code alone.
+
+## What this repo is
+
+A deterministic static-analysis bridge: it extracts LLVM bitcode from Cargo
+crates, runs UNSW's SVF (`saber`, `wpa`/`ae`) and RUPTA inside a pinned
+container, and translates findings into rustc-style JSON diagnostics
+(`DiagnosticReport`) exposed via a CLI (`cargo-svf-guard check|bench|mcp`).
+Verification is 100% deterministic — never introduce LLM-judged grading.
+
+## Commands
+
+```sh
+cargo test --workspace            # the check every change must pass
+cargo run -p svf-guard-cli -- check --manifest-path <crate>/Cargo.toml [--backend saber|wpa|rupta] [--format json|human]
+cargo clippy --workspace -- -D warnings
+
+docker build -t cargo-svf-guard . # hermetic toolchain (SVF + LLVM + RUPTA + Rust)
+docker run --rm -v "$PWD":/work -w /work cargo-svf-guard check --manifest-path /work/path/Cargo.toml
+```
+
+Exit codes: `0` = no diagnostics, `1` = at least one error diagnostic,
+`2` = infrastructure failure (missing tool, timeout, broken IR).
+
+## Workspace layout
+
+| Crate | Role |
+|---|---|
+| `crates/svf-guard-core` | Versioned schemas (`DiagnosticReport`, `SourceSpan`, `ValueFlowStep`, `SvfDiagnostic`), `AnalyzerBackend` trait, rule-ID registry, `CoreError`. The wire contract — additive changes only. |
+| `crates/cargo-ir-extract` | `cargo build --emit=llvm-bc` into a private target dir, artifact→`.bc` discovery, `llvm-link` merge, allocator **rename pass**, `target/svf-cache/<key>/` caching. |
+| `crates/svf-runner` | Subprocess runner: fixed argv per backend, `LC_ALL=C`/`TZ=UTC`, hard timeouts, one SABER checker per invocation. |
+| `crates/diag-translator` | Parses SVF terminal output + `!DILocation` fragments → spans, value-flow traces, structural constraints. |
+| `crates/svf-guard-cli` | Binary `cargo-svf-guard`: `check`, `bench`, `mcp`; `backends.rs` holds the three `AnalyzerBackend` impls. |
+| `benchmarks/cases/` | 12 standalone crates (own `[workspace]` tables); `benchmarks/eval_harness/` runs the 3-condition comparison. |
+
+## Non-negotiable invariants
+
+1. **`#![forbid(unsafe_code)]` in all five workspace crates** (enforced via
+   `[workspace.lints.rust]`). Benchmark cases are exempt *by design* — they
+   exist to contain unsafe bugs.
+2. **One SABER checker per invocation.** Upstream `saber.cpp` dispatches
+   `-leak`/`-dfree`/`-fileck` in an if/else chain; combining flags runs only
+   the first. `run_saber` performs three separate runs.
+3. **The rename pass is load-bearing.** SABER classifies alloc/free sites
+   by *exact callee name* (`SaberCheckerAPI` map: `malloc`, `free`, …).
+   Rust symbols (v0 mangled `_R…5alloc5alloc5alloc`, legacy `_ZN…17h…`,
+   and `__rust_*`/`__rdl_*`/`exchange_malloc` shims) are rewritten to those
+   names at the `.ll` level by `cargo-ir-extract::apply_rename_rules`.
+   SVF's extapi merge keeps application-side declarations (matching by name
+   with annotations), so signatures don't have to match. Removing or
+   weakening this silently disables all leak/double-free detection — its
+   tests are the guardrail.
+4. **Span policy: in-crate only.** Findings whose locations all resolve
+   outside the analyzed crate (`library/…`, `/rustc/…`, absolute sysroot
+   paths, `..` escapes) are dropped. This is what keeps the negative
+   controls (`case_11`, `case_12`) at zero diagnostics. Precision over
+   recall: never "fix" a negative-control failure by loosening this filter
+   without evidence the finding is genuinely in-crate.
+5. **Timeouts are errors, never partial passes** (`CoreError::Timeout`).
+   A missing binary is `ToolMissing`, not an empty report.
+6. **Cache correctness**: key = sha256(`Cargo.lock` ‖ `rustc -vV` ‖ extraction
+   flags); artifacts under `target/svf-cache/<key>/` with a
+   `link-manifest.json` (input paths + mtimes) gating relink. The private
+   `cargo-target/` prevents flag thrash against the user's own builds.
+7. **Deterministic output**: sorted inputs (`llvm-link` order), fixed argv,
+   no timestamps in reports (`elapsed_ms` is the only measured value), no
+   locale-dependent parsing.
+
+## Upstream facts (verified against pinned commits)
+
+- **SVF** `631f4d1352482bfc8f038351f0be3e32ed29f151`: `./build.sh` downloads
+  prebuilt **LLVM 22.1.0** + **Z3 4.15.4**; tools land in
+  `Release-build/bin/{saber,wpa,ae}`; extapi at
+  `Release-build/lib/extapi.bc` (resolved via `SVF_DIR` or the compile-time
+  build dir).
+- rustc **1.98.1** bundles **LLVM 22.1.8** → bitcode-compatible with SVF's
+  LLVM 22.1. Rust default mangling is **v0**.
+- **Bug-detector ownership**: leak/double-free/file ⇒ `saber`;
+  null-deref/buffer-overflow ⇒ `ae -null-deref -overflow` (despite the flag
+  living near WPA); `wpa -ander` itself is points-to only. `run_wpa` runs
+  the whole suite (`WpaSuite`).
+- SVF prints findings immediately from `SVFBugReport::addSaberBug` to
+  stderr as `NeverFree|PartialLeak|Double Free|FileNeverClose|…` with
+  embedded `{ "ln": n, "cl": n, "fl": "file" }` location fragments — that
+  is the parsing contract in `diag-translator`.
+- **RUPTA** `b19f187e9cbe37b5afb1103d88b663253e1f0a03`
+  (`rustanlys/rupta`): MIR-based, needs pinned `nightly-2024-02-03` with
+  `rust-src`/`rustc-dev`; binaries `cargo-pta`/`pta`; no bug checkers — its
+  backend verifies the crate analyzes cleanly and dumps points-to/call
+  graph, it does *not* emit bug diagnostics.
+
+## Testing conventions
+
+- Unit tests live inline (`#[cfg(test)] mod tests`) in each module; cross-
+  crate end-to-end tests go in `crates/*/tests/`.
+- Host-deterministic by construction: integration tests stub the LLVM tools
+  with shell scripts (`extraction.rs`); the real LLVM/SVF path is covered
+  by the Docker E2E runs (`case_01` flagged, `case_11` clean).
+- New parser code needs a fixture test with output copied from the real
+  tool (re-capture after upgrading SVF — terminal format is upstream's).
+- Before yielding any change: `cargo test --workspace` must be green.
+
+## Benchmark contract
+
+`benchmarks/cases/case_01`…`case_10` contain subtle memory/aliasing bugs
+that must be flagged (`cargo-svf-guard` exits 1) while `cargo check` and
+`cargo clippy -- -D warnings` pass with **zero warnings** on all 12 cases;
+`case_11`/`case_12` are negative controls that must produce **zero
+diagnostics**. `cargo-svf-guard bench` writes the comparison table
+(README.md keeps a generated copy). Cases are standalone crates (empty
+`[workspace]` table), std-only dependencies, no network needed.

@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/svf-guard-core",
+    "crates/cargo-ir-extract",
+    "crates/svf-runner",
+    "crates/diag-translator",
+    "crates/svf-guard-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["cargo-svf-guard contributors"]
+repository = "https://github.com/allentv/cargo-svf-guard"
+
+[workspace.dependencies]
+# Internal crates
+svf-guard-core = { path = "crates/svf-guard-core" }
+cargo-ir-extract = { path = "crates/cargo-ir-extract" }
+svf-runner = { path = "crates/svf-runner" }
+diag-translator = { path = "crates/diag-translator" }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Errors
+anyhow = "1"
+thiserror = "2"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Misc
+cargo_metadata = "0.19"
+regex = "1"
+sha2 = "0.10"
+wait-timeout = "0.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+strip = true

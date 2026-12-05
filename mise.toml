@@ -1,0 +1,20 @@
+# Tooling pins for cargo-svf-guard host development.
+#
+# Host toolchain (build/test/lint) is pinned here; the hermetic analysis
+# toolchain (SVF + LLVM + Z3 + RUPTA + containerized Rust) is pinned in the
+# Dockerfile — that image is what `bench` and CI-grade verification run in.
+
+[tools]
+rust = "1.98.1"
+
+[tasks.test]
+description = "Run the full workspace test suite (required before yielding any change)"
+run = "cargo test --workspace"
+
+[tasks.lint]
+description = "Clippy with warnings denied across all targets"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.check]
+description = "test + lint"
+run = ["mise run test", "mise run lint"]

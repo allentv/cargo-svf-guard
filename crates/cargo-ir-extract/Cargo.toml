@@ -1,0 +1,22 @@
+[package]
+name = "cargo-ir-extract"
+description = "Workspace-aware LLVM bitcode extraction with dependency caching for cargo-svf-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+svf-guard-core = { workspace = true }
+svf-runner = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+cargo_metadata = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

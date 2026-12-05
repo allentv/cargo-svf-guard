@@ -77,18 +77,16 @@ edition = "2021"
     fs::create_dir_all(root_crate.join("src")).unwrap();
     fs::write(
         root_crate.join("Cargo.toml"),
-        format!(
-            r#"[package]
+        r#"[package]
 name = "fixture"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-local-dep = {{ path = "../local_dep" }}
+local-dep = { path = "../local_dep" }
 
 [workspace]
-"#
-        ),
+"#,
     )
     .unwrap();
     fs::write(

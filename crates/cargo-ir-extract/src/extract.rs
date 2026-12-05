@@ -269,7 +269,7 @@ pub fn extract_bitcode(config: &ExtractConfig) -> anyhow::Result<ExtractedBitcod
     let key = cache_key(CacheKeyInput {
         lock_bytes: &lock_bytes,
         rustc_verbose: &rustc_verbose,
-        flags: &RUSTC_FLAGS,
+        flags: RUSTC_FLAGS,
     });
 
     let cache_base = match &config.cache_base {
@@ -551,12 +551,12 @@ mod tests {
         let a = cache_key(CacheKeyInput {
             lock_bytes: b"lock-v1",
             rustc_verbose: "rustc 1.98.1\nLLVM version: 22.1.8",
-            flags: &flags,
+            flags,
         });
         let b = cache_key(CacheKeyInput {
             lock_bytes: b"lock-v1",
             rustc_verbose: "rustc 1.98.1\nLLVM version: 22.1.8",
-            flags: &flags,
+            flags,
         });
         assert_eq!(a, b);
         assert_eq!(a.len(), 64);
@@ -564,12 +564,12 @@ mod tests {
         let different_lock = cache_key(CacheKeyInput {
             lock_bytes: b"lock-v2",
             rustc_verbose: "rustc 1.98.1\nLLVM version: 22.1.8",
-            flags: &flags,
+            flags,
         });
         let different_toolchain = cache_key(CacheKeyInput {
             lock_bytes: b"lock-v1",
             rustc_verbose: "rustc 1.99.0\nLLVM version: 23.0.0",
-            flags: &flags,
+            flags,
         });
         let different_flags = cache_key(CacheKeyInput {
             lock_bytes: b"lock-v1",

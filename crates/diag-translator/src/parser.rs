@@ -4,15 +4,15 @@
 //! (`SVFBugReport::addSaberBug` → `printBugToTerminal`):
 //!
 //! ```text
-//! <color>	 NeverFree : memory allocation at : ({ "ln": 14, "cl": 9, "fl": "src/lib.rs" })
+//! <color>     NeverFree : memory allocation at : ({ "ln": 14, "cl": 9, "fl": "src/lib.rs" })
 //! ```
 //!
 //! partial leaks / double frees / file leaks additionally carry a path
 //! section:
 //!
 //! ```text
-//! 	 conditional free path:
-//! 	 --> ({ "ln": 12, "cl": 5, "fl": "src/lib.rs" }|<condition>)
+//!      conditional free path:
+//!      --> ({ "ln": 12, "cl": 5, "fl": "src/lib.rs" }|<condition>)
 //! ```
 //!
 //! The parser strips ANSI color first, locates finding headers by kind,
@@ -248,10 +248,7 @@ fn to_diagnostic(
 
     // Out-of-crate policy: keep only diagnostics attributable to the crate
     // under analysis (header span in-crate, else an in-crate trace step).
-    let primary_span: SourceSpan = match header_span.or(first_trace_span) {
-        Some(span) => span,
-        None => return None,
-    };
+    let primary_span: SourceSpan = header_span.or(first_trace_span)?;
 
     let message = format!("{headline} ({})", primary_span.location());
 

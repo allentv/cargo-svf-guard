@@ -32,7 +32,7 @@ pub struct SvfWpaBackend;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RuptaBackend;
 
-fn bitcode_of<'r>(request: &'r AnalysisRequest, backend: BackendKind) -> Result<&'r Path, CoreError> {
+fn bitcode_of(request: &AnalysisRequest, backend: BackendKind) -> Result<&Path, CoreError> {
     match &request.target {
         AnalysisTarget::Bitcode { merged_bc } => Ok(merged_bc),
         AnalysisTarget::Crate { .. } => Err(CoreError::Other(format!(

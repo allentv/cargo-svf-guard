@@ -1,0 +1,8 @@
+[package]
+name = "case_11_safe_control_raii"
+version = "0.1.0"
+edition = "2021"
+
+# Benchmark cases are standalone crates: detach from the repo workspace so
+# `cargo build` (and the extraction cache) stay self-contained.
+[workspace]

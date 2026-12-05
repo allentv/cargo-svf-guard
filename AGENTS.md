@@ -110,6 +110,37 @@ Exit codes: `0` = no diagnostics, `1` = at least one error diagnostic,
   tool (re-capture after upgrading SVF — terminal format is upstream's).
 - Before yielding any change: `cargo test --workspace` must be green.
 
+## Debugging & diagnosis (earned the hard way)
+
+- **Silent analysis (0 findings where one is expected)** — inspect the
+  cached module: every `check` run leaves
+  `target/svf-cache/<key>/{merged.ll, merged.raw.bc, merged.svf.bc}` +
+  `link-manifest.json`. Checklist: (1) `grep '@malloc\|@free\|@calloc' merged.ll`
+  — are the allocator call sites present *and renamed*? (2) diff against a
+  known-good case (case_01); (3) run the raw tool in the container and read
+  its stderr verbatim: `docker run --rm --entrypoint sh cargo-svf-guard:e2e
+  -c 'saber -leak <merged.svf.bc>'` — findings print to stderr as
+  `NeverFree|PartialLeak|Double Free|FileNeverClose|…` blocks.
+  Unmatched renames = the silent-failure mode; add the observed symbol to
+  `rename.rs` tests.
+- **Analyzer crash (assertion/abort)** — binary-search the rename: run the
+  same checker on `merged.raw.bc` (pre-rename). Crash only post-rename ⇒
+  our rewrite (declaration collapse, arity); crash both ⇒ the module
+  itself. Exit code surfaces as `❌ error (tool: …)` in bench cells.
+- **SABER prints duplicate identical blocks** for one source (several
+  slices render the same); the parser deduplicates exact `Eq` matches —
+  don't "fix" a reappeared duplicate by weakening dedup.
+- **`ae` requires an entry**: default `-ae-fun-entry=main` aborts on
+  library crates (`main/svf.main not found`); the pinned commit's OptionMap
+  offers `-ae-fun-entry=no-main` = "analyze from every no-external-caller
+  SCC" — the correct mode for libs; wired into `run_wpa`'s AE invocation.
+- **Host vs container**: hosts have no LLVM/SVF by design — all real-tool
+  verification runs through the image; host tests stub LLVM tools with
+  shell scripts (`extraction.rs`).
+- **Result rendering contract**: bench tables must stay byte-stable (no
+  timestamps/durations anywhere); parallel execution aggregates sorted by
+  case name before render.
+
 ## Benchmark contract
 
 `benchmarks/cases/case_01`…`case_10` contain subtle memory/aliasing bugs

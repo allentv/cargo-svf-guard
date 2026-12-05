@@ -283,6 +283,16 @@ fn parse_output(
             None => findings.dropped_out_of_crate += 1,
         }
     }
+    // SABER can report the same source through several slices, emitting
+    // byte-identical finding blocks. Diagnostics are Eq, so drop exact
+    // duplicates (first occurrence wins — order stays deterministic).
+    let mut unique: Vec<SvfDiagnostic> = Vec::with_capacity(findings.diagnostics.len());
+    for diag in findings.diagnostics {
+        if !unique.contains(&diag) {
+            unique.push(diag);
+        }
+    }
+    findings.diagnostics = unique;
     findings
 }
 
@@ -459,6 +469,25 @@ mod tests {
         let findings = parse_wpa_output(wpa, "", &crate_root, &workspace_root);
         assert_eq!(findings.diagnostics.len(), 1);
         assert_eq!(findings.diagnostics[0].rule_id, rules::NULL_DEREF);
+    }
+
+    #[test]
+    fn identical_finding_blocks_are_deduplicated() {
+        // Observed with real SABER output: the same PartialLeak block is
+        // printed twice for one source (two slices, identical rendering).
+        let (crate_root, workspace_root) = roots();
+        let doubled = format!("{NEVER_FREE}{NEVER_FREE}");
+        let findings = parse_saber_output("", &doubled, &crate_root, &workspace_root);
+        assert_eq!(
+            findings.diagnostics.len(),
+            1,
+            "identical blocks must collapse: {:?}",
+            findings.diagnostics
+        );
+        // Distinct findings must NOT collapse.
+        let distinct = format!("{NEVER_FREE}{DOUBLE_FREE}{NEVER_FREE}");
+        let findings = parse_saber_output("", &distinct, &crate_root, &workspace_root);
+        assert_eq!(findings.diagnostics.len(), 2);
     }
 
     #[test]

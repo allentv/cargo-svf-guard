@@ -21,6 +21,7 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 cargo_metadata = { workspace = true }
+rayon = { workspace = true }
 
 [lints]
 workspace = true

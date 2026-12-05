@@ -36,6 +36,7 @@ clap = { version = "4", features = ["derive"] }
 
 # Misc
 cargo_metadata = "0.19"
+rayon = "1"
 regex = "1"
 sha2 = "0.10"
 wait-timeout = "0.2"

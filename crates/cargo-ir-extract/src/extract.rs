@@ -1,18 +1,26 @@
 //! Build crates with full debug info, collect their LLVM bitcode, and merge
 //! crate + local dependency bitcode into one cached `merged.svf.bc`.
 //!
-//! Pipeline (all under `<workspace>/target/svf-cache/<key>/`):
+//! Pipeline (under `<workspace>/target/svf-cache/`):
 //!
-//! 1. Hash `Cargo.lock` + `rustc -vV` + the exact rustc flags ⇒ `key`.
-//! 2. `cargo build --message-format=json` into `<key>/cargo-target/` with
-//!    `CARGO_ENCODED_RUSTFLAGS` forcing
-//!    `-C debuginfo=2 -C opt-level=0 -C embed-bitcode=yes --emit=llvm-bc`.
-//!    The private target directory isolates the fingerprint (no thrash with
-//!    the user's own `cargo check`) while caching every dependency build.
+//! 1. Hash `Cargo.lock` + `Cargo.toml` + every local package's `.rs`
+//!    sources + `rustc -vV` + the exact rustc flags ⇒ `key`. When
+//!    `<key>/merged.svf.bc` already exists the pipeline returns it
+//!    immediately: unchanged cases skip cargo and llvm-link entirely.
+//! 2. `cargo build --message-format=json` into the STABLE
+//!    `svf-cache/cargo-target/` (shared across source versions — cargo's
+//!    fingerprints own recompilation) with `CARGO_ENCODED_RUSTFLAGS`
+//!    forcing `-C debuginfo=2 -C opt-level=0 -C embed-bitcode=yes
+//!    --emit=llvm-bc`. The private target directory isolates the
+//!    fingerprint (no thrash with the user's own `cargo check`) while
+//!    caching every dependency build.
 //! 3. Locate each artifact's `<crate>-<metadata>.bc` from the JSON artifact
 //!    messages (package id ⇒ local package ⇒ metadata-hash filename).
 //! 4. `llvm-link` crate + local (path/workspace) dependency bitcode — sorted
-//!    for determinism — into `merged.raw.bc`.
+//!    for determinism — into `merged.raw.bc`. The sysroot is never linked:
+//!    `std`/`core`/`alloc` stay external calls that SVF answers from its
+//!    built-in allocator/API summaries (`malloc`, `free`, and the renamed
+//!    `__rust_alloc`/`__rust_dealloc`), keeping modules small.
 //! 5. `llvm-dis` → [`crate::rename::apply_rename_rules`] → `llvm-as` ⇒
 //!    `merged.svf.bc` (the analysis-ready artifact).
 //!
@@ -62,14 +70,31 @@ pub struct CacheKeyInput<'a> {
     pub rustc_verbose: &'a str,
     /// The rustc flags used for extraction.
     pub flags: &'a [&'a str],
+    /// Raw bytes of the analyzed package's `Cargo.toml`.
+    pub manifest_bytes: &'a [u8],
+    /// `(workspace-relative path, contents)` for every source file of the
+    /// local packages, sorted by path — the inputs that decide whether a
+    /// cached `merged.svf.bc` is still final.
+    pub source_files: &'a [(String, Vec<u8>)],
 }
 
 /// Deterministic cache key: 32 hex chars derived from the lockfile, the
-/// toolchain identity, and the extraction flags.
+/// manifest, every local source file, the toolchain identity, and the
+/// extraction flags. Identical inputs ⇒ identical key ⇒ the merged
+/// bitcode is reused without rebuilding.
 pub fn cache_key(input: CacheKeyInput<'_>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.lock_bytes);
     hasher.update([0u8]);
+    hasher.update(input.manifest_bytes);
+    hasher.update([0u8]);
+    for (path, contents) in input.source_files {
+        hasher.update(path.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((contents.len() as u64).to_le_bytes());
+        hasher.update(contents);
+        hasher.update([0u8]);
+    }
     hasher.update(input.rustc_verbose.as_bytes());
     hasher.update([0u8]);
     for flag in input.flags {
@@ -239,6 +264,28 @@ fn locate_bc(stem: &str, filenames: &[String], build_start: SystemTime) -> Optio
     None
 }
 
+/// Every `.rs` input of the *local* packages (workspace members and path
+/// dependencies): workspace-relative path → contents, sorted by path.
+/// Targets without readable files (e.g. an absent optional `build.rs`)
+/// are skipped.
+fn collect_source_files(
+    metadata: &cargo_metadata::Metadata,
+    workspace_root: &Path,
+) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    let mut files = std::collections::BTreeMap::new();
+    for package in metadata.packages.iter().filter(|package| package.source.is_none()) {
+        for target in &package.targets {
+            let path = target.src_path.as_std_path();
+            let Ok(bytes) = fs::read(path) else {
+                continue;
+            };
+            let relative = path.strip_prefix(workspace_root).unwrap_or(path);
+            files.insert(relative.to_string_lossy().replace('\\', "/"), bytes);
+        }
+    }
+    Ok(files.into_iter().collect())
+}
+
 fn rustc_verbose() -> anyhow::Result<String> {
     // `rustc -vV` is cheap and hermetic: its output pins the exact compiler
     // and bundled LLVM version, both of which define the bitcode format.
@@ -259,25 +306,70 @@ pub fn extract_bitcode(config: &ExtractConfig) -> anyhow::Result<ExtractedBitcod
     let package = package_under_analysis(&metadata, &config.manifest_path)?;
     let crate_name = package.name.clone();
 
+    let workspace_root = PathBuf::from(metadata.workspace_root.as_std_path());
+
     let lock_path = metadata.workspace_root.join("Cargo.lock");
     let lock_bytes = match fs::read(&lock_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(err).with_context(|| format!("read {lock_path}")),
     };
+    let manifest_bytes = fs::read(&config.manifest_path)
+        .with_context(|| format!("read {}", config.manifest_path.display()))?;
+    let source_files = collect_source_files(&metadata, workspace_root.as_path())?;
     let rustc_verbose = rustc_verbose()?;
     let key = cache_key(CacheKeyInput {
         lock_bytes: &lock_bytes,
         rustc_verbose: &rustc_verbose,
         flags: RUSTC_FLAGS,
+        manifest_bytes: &manifest_bytes,
+        source_files: &source_files,
     });
 
     let cache_base = match &config.cache_base {
         Some(base) => base.clone(),
-        None => PathBuf::from(metadata.workspace_root.as_std_path()).join("target"),
+        None => workspace_root.clone().join("target"),
     };
-    let cache_dir = cache_base.join("svf-cache").join(&key);
-    let cargo_target_dir = cache_dir.join("cargo-target");
+    let svf_cache_root = cache_base.join("svf-cache");
+    let cache_dir = svf_cache_root.join(&key);
+    // The cargo target dir is deliberately STABLE across source versions:
+    // cargo's own fingerprints decide recompilation, so editing `src/`
+    // must not evict incremental dependency builds.
+    let cargo_target_dir = svf_cache_root.join("cargo-target");
+
+    // Source-keyed fast path: manifest + local sources + toolchain +
+    // flags all unchanged ⇒ `merged.svf.bc` is final. Skip the cargo
+    // build and llvm-link entirely — an unchanged benchmark case costs
+    // a metadata query, a `rustc -vV`, and two `stat` calls.
+    let merged_bc = cache_dir.join("merged.svf.bc");
+    let merged_ll = cache_dir.join("merged.ll");
+    let manifest_path = cache_dir.join("link-manifest.json");
+    if merged_bc.is_file() && merged_ll.is_file() {
+        if let Ok(text) = fs::read_to_string(&manifest_path) {
+            if let Ok(linked) = serde_json::from_str::<LinkManifest>(&text) {
+                return Ok(ExtractedBitcode {
+                    crate_name,
+                    merged_bc,
+                    merged_ll,
+                    dep_bcs: linked
+                        .inputs
+                        .into_iter()
+                        .map(|(path, _)| PathBuf::from(path))
+                        .collect(),
+                    cache_dir,
+                    cargo_target_dir,
+                    workspace_root,
+                    cache_hit: true,
+                    renamed_symbols: linked.renamed_symbols,
+                });
+            }
+        }
+    }
+
+    // Both directories exist before the build: `<key>/` holds the merged
+    // artifacts (llvm-link writes there), `cargo-target/` holds the build.
+    fs::create_dir_all(&cache_dir)
+        .with_context(|| format!("create {}", cache_dir.display()))?;
     fs::create_dir_all(&cargo_target_dir)
         .with_context(|| format!("create {}", cargo_target_dir.display()))?;
 
@@ -380,10 +472,9 @@ pub fn extract_bitcode(config: &ExtractConfig) -> anyhow::Result<ExtractedBitcod
     dep_bcs.sort();
 
     // 3. Link + rename, reusing a fresh merged artifact when possible.
+    //    (`merged_ll` / `merged_bc` / `manifest_path` were already computed
+    //    above when the fast path was attempted.)
     let merged_raw = cache_dir.join("merged.raw.bc");
-    let merged_ll = cache_dir.join("merged.ll");
-    let merged_bc = cache_dir.join("merged.svf.bc");
-    let manifest_path = cache_dir.join("link-manifest.json");
 
     let mut inputs = Vec::with_capacity(dep_bcs.len());
     for bc in &dep_bcs {
@@ -572,17 +663,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cache_key_is_stable_and_flag_sensitive() {
+    fn cache_key_is_stable_and_sensitive_to_every_input() {
         let flags = RUSTC_FLAGS;
+        let sources: Vec<(String, Vec<u8>)> =
+            vec![("src/lib.rs".to_string(), b"fn one() {}".to_vec())];
         let a = cache_key(CacheKeyInput {
             lock_bytes: b"lock-v1",
             rustc_verbose: "rustc 1.98.1\nLLVM version: 22.1.8",
             flags,
+            manifest_bytes: b"[package]\nname = \"demo\"\n",
+            source_files: &sources,
         });
         let b = cache_key(CacheKeyInput {
             lock_bytes: b"lock-v1",
             rustc_verbose: "rustc 1.98.1\nLLVM version: 22.1.8",
             flags,
+            manifest_bytes: b"[package]\nname = \"demo\"\n",
+            source_files: &sources,
         });
         assert_eq!(a, b);
         assert_eq!(a.len(), 64);
@@ -591,20 +688,42 @@ mod tests {
             lock_bytes: b"lock-v2",
             rustc_verbose: "rustc 1.98.1\nLLVM version: 22.1.8",
             flags,
+            manifest_bytes: b"[package]\nname = \"demo\"\n",
+            source_files: &sources,
         });
         let different_toolchain = cache_key(CacheKeyInput {
             lock_bytes: b"lock-v1",
             rustc_verbose: "rustc 1.99.0\nLLVM version: 23.0.0",
             flags,
+            manifest_bytes: b"[package]\nname = \"demo\"\n",
+            source_files: &sources,
         });
         let different_flags = cache_key(CacheKeyInput {
             lock_bytes: b"lock-v1",
             rustc_verbose: "rustc 1.98.1\nLLVM version: 22.1.8",
             flags: &["-C", "opt-level=2"],
+            manifest_bytes: b"[package]\nname = \"demo\"\n",
+            source_files: &sources,
+        });
+        let different_manifest = cache_key(CacheKeyInput {
+            lock_bytes: b"lock-v1",
+            rustc_verbose: "rustc 1.98.1\nLLVM version: 22.1.8",
+            flags,
+            manifest_bytes: b"[package]\nname = \"other\"\n",
+            source_files: &sources,
+        });
+        let edited_source = cache_key(CacheKeyInput {
+            lock_bytes: b"lock-v1",
+            rustc_verbose: "rustc 1.98.1\nLLVM version: 22.1.8",
+            flags,
+            manifest_bytes: b"[package]\nname = \"demo\"\n",
+            source_files: &[("src/lib.rs".to_string(), b"fn two() {}".to_vec())],
         });
         assert_ne!(a, different_lock);
         assert_ne!(a, different_toolchain);
         assert_ne!(a, different_flags);
+        assert_ne!(a, different_manifest);
+        assert_ne!(a, edited_source);
     }
 
     #[test]

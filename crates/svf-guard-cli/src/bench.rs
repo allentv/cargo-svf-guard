@@ -17,9 +17,11 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use svf_guard_core::BackendKind;
 use svf_runner::run_capture;
 
@@ -28,6 +30,12 @@ use crate::BenchArgs;
 
 /// Hard timeout for each `cargo check` / `cargo clippy` subprocess.
 const CONDITION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Strict per-backend analysis timeout for the sweep: every SABER/WPA
+/// invocation is killed after 15 s so one pathological case can never
+/// stall the suite. The extraction build is not bounded by this (it runs
+/// before the analysis request and is itself cached).
+const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Rendered state of one benchmark condition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,53 +100,44 @@ impl CaseResult {
 /// unwritable output path).
 pub fn run(args: BenchArgs) -> Result<i32> {
     let cases = discover_cases(&args.cases_dir)?;
-    let analysis_timeout = Duration::from_secs(svf_guard_core::DEFAULT_TIMEOUT_SECS);
-
     // Cases are fully isolated (each standalone crate owns its `target/`
-    // and `target/svf-cache/`, and none touch the registry), so they run
-    // in parallel across a bounded worker pool. Chunks preserve the sorted
-    // order and results are re-sorted by name before rendering, so the
-    // report is byte-identical to a sequential run.
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, cases.len());
-    let chunk_size = cases.len().div_ceil(workers);
-    let mut results: Vec<CaseResult> = std::thread::scope(|scope| {
-        let handles: Vec<_> = cases
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let chunk = chunk.to_vec();
-                scope.spawn(move || {
-                    chunk
-                        .into_iter()
-                        .map(|(name, case_dir)| {
-                            let manifest = case_dir.join("Cargo.toml");
-                            let check = cargo_condition(&manifest, "check", &[]);
-                            let clippy = cargo_condition(
-                                &manifest,
-                                "clippy",
-                                &["--", "-D", "warnings"],
-                            );
-                            let (svf, svf_outcome) =
-                                svf_condition(&manifest, analysis_timeout);
-                            CaseResult {
-                                name,
-                                check,
-                                clippy,
-                                svf,
-                                svf_outcome,
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("benchmark worker panicked"))
-            .collect::<Vec<_>>()
-    });
+    // and `target/svf-cache/`, and none touch the registry or a shared
+    // temp path), so rayon runs them concurrently on a pool sized by
+    // `available_parallelism()`. `par_iter().collect()` preserves the
+    // sorted input order and results are re-sorted by name before
+    // rendering, so the report is byte-identical to a sequential run;
+    // only the streaming progress lines vary with completion order.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        )
+        .build_global();
+    let total_cases = cases.len();
+    let completed = AtomicUsize::new(0);
+    let mut results: Vec<CaseResult> = cases
+        .par_iter()
+        .map(|(name, case_dir)| {
+            let started = Instant::now();
+            let manifest = case_dir.join("Cargo.toml");
+            let check = cargo_condition(&manifest, "check", &[]);
+            let clippy = cargo_condition(&manifest, "clippy", &["--", "-D", "warnings"]);
+            let (svf, svf_outcome) = svf_condition(&manifest, ANALYSIS_TIMEOUT);
+            let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
+            println!(
+                "[{done}/{total_cases}] {name} ... done ({}ms)",
+                started.elapsed().as_millis()
+            );
+            CaseResult {
+                name: name.clone(),
+                check,
+                clippy,
+                svf,
+                svf_outcome,
+            }
+        })
+        .collect();
     results.sort_by(|left, right| left.name.cmp(&right.name));
 
     let held = results.iter().filter(|row| row.expectation_held()).count();

@@ -105,9 +105,18 @@ pub fn run_wpa(merged_bc: &Path, timeout: Duration) -> Result<WpaSuite, CoreErro
         run_capture(WPA_BIN, &["-ander", bc], timeout, &[], None)?,
         "wpa -ander",
     )?;
+    // `-ae-fun-entry=no-main`: analyze from every no-external-caller SCC
+    // instead of requiring `main` — benchmark cases (and most crates under
+    // check) are libraries whose roots are their public functions.
     let ae = ensure_success(
-        run_capture(AE_BIN, &["-overflow", "-null-deref", bc], timeout, &[], None)?,
-        "ae -overflow -null-deref",
+        run_capture(
+            AE_BIN,
+            &["-ae-fun-entry=no-main", "-overflow", "-null-deref", bc],
+            timeout,
+            &[],
+            None,
+        )?,
+        "ae -ae-fun-entry=no-main -overflow -null-deref",
     )?;
     Ok(WpaSuite { wpa, ae })
 }

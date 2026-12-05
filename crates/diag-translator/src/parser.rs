@@ -28,7 +28,7 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 use svf_guard_core::{
-    rules, DiagnosticReport, SvfDiagnostic, SourceSpan, ValueFlowStep, SEVERITY_ERROR,
+    rules, DiagnosticReport, SvfDiagnostic, ValueFlowStep, SEVERITY_ERROR,
 };
 
 use crate::constraints::structural_constraint;
@@ -251,10 +251,27 @@ fn to_diagnostic(
     }
 
     // Out-of-crate policy: keep only diagnostics attributable to the crate
-    // under analysis (header span in-crate, else an in-crate trace step).
-    let primary_span: SourceSpan = header_span.or(first_trace_span)?;
+    // under analysis (header span in-crate, else an in-crate trace step) —
+    // with ONE exception. SABER source-sink rules are never filtered: a
+    // genuine leak whose only printed location is the inlined std allocator
+    // frame (`library/alloc/...`) is still the crate's bug — a true leak
+    // that would otherwise vanish. Such findings are kept with
+    // `primary_span: None` instead of hidden. AE rules keep the strict
+    // drop: the negative controls depend on it (origin.rs only suppresses
+    // AE findings it can positively classify).
+    let primary_span = header_span.or(first_trace_span);
+    let is_saber_rule = matches!(
+        rule_id,
+        rules::UAF | rules::LEAK | rules::DOUBLE_FREE | rules::FILE_LEAK
+    );
+    if primary_span.is_none() && !is_saber_rule {
+        return None;
+    }
 
-    let message = format!("{headline} ({})", primary_span.location());
+    let message = match &primary_span {
+        Some(span) => format!("{headline} ({})", span.location()),
+        None => format!("{headline} [site resolves only to inlined std code]"),
+    };
 
     // Trace steps that resolved outside the crate are dropped so the trace
     // never points an agent at library files; survivors are renumbered so
@@ -264,12 +281,12 @@ fn to_diagnostic(
         step.step_index = position;
     }
 
-    let constraint = structural_constraint(rule_id, Some(&primary_span));
+    let constraint = structural_constraint(rule_id, primary_span.as_ref());
     Some(SvfDiagnostic {
         rule_id: rule_id.to_string(),
         severity: SEVERITY_ERROR.to_string(),
         message,
-        primary_span: Some(primary_span),
+        primary_span,
         value_flow_trace: trace,
         structural_constraint: constraint,
     })
@@ -449,20 +466,46 @@ mod tests {
     }
 
     #[test]
-    fn drops_findings_only_in_std_sources() {
+    fn keeps_std_only_saber_findings_without_span() {
+        // A true NeverFree whose only printed location is the inlined std
+        // allocator frame must still report (the MCP box-leak fixture) —
+        // SABER findings are never filtered, only left unspanned.
         let (crate_root, workspace_root) = roots();
         let std_only = "\t NeverFree : memory allocation at : \
 ({ \"ln\": 100, \"cl\": 2, \"fl\": \"library/alloc/src/vec/mod.rs\" })\n";
         let findings = parse_saber_output("", std_only, &crate_root, &workspace_root);
-        assert!(findings.diagnostics.is_empty());
-        assert_eq!(findings.dropped_out_of_crate, 1);
+        assert_eq!(findings.dropped_out_of_crate, 0);
+        assert_eq!(findings.diagnostics.len(), 1);
+        let diag = &findings.diagnostics[0];
+        assert_eq!(diag.rule_id, rules::LEAK);
+        assert!(diag.primary_span.is_none());
+        assert!(!diag.message.is_empty());
+        assert!(!diag.structural_constraint.is_empty());
+        assert!(
+            diag.value_flow_trace.is_empty(),
+            "external steps must not leak into the trace: {:?}",
+            diag.value_flow_trace
+        );
     }
 
     #[test]
-    fn drops_findings_with_no_location_at_all() {
+    fn keeps_locless_saber_findings_without_span() {
         let (crate_root, workspace_root) = roots();
         let locless = "\t NeverFree : memory allocation at : ({ })\n";
         let findings = parse_saber_output("", locless, &crate_root, &workspace_root);
+        assert_eq!(findings.dropped_out_of_crate, 0);
+        assert_eq!(findings.diagnostics.len(), 1);
+        assert!(findings.diagnostics[0].primary_span.is_none());
+    }
+
+    #[test]
+    fn drops_std_only_ae_findings() {
+        // The strict out-of-crate drop stays in force for AE rules — the
+        // negative controls (case_11/case_12) depend on it.
+        let (crate_root, workspace_root) = roots();
+        let std_only = "\t FullNullPtrDereference : dereference at : \
+({ \"ln\": 100, \"cl\": 2, \"fl\": \"library/core/src/option.rs\" })\n";
+        let findings = parse_wpa_output(std_only, "", &crate_root, &workspace_root, None);
         assert!(findings.diagnostics.is_empty());
         assert_eq!(findings.dropped_out_of_crate, 1);
     }

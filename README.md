@@ -85,68 +85,69 @@ flowchart LR
 
 ## Design notes & motivation
 
-### Why this exists
+Why the tool exists, and the integration decisions that shaped it — the
+short version for anyone evaluating cargo-svf-guard for their own workflow.
 
-- **Linters can't catch these bugs.** `cargo check` and `cargo clippy` make
-  sure your code compiles and follows style rules — not that it frees what
-  it allocates. All 12 example programs in this repo pass both tools, yet 10
-  of them hide real bugs: leaks, double frees, use-after-free, out-of-bounds
-  writes.
-- **Running the code isn't enough either.** Tools like Miri and AddressSanitizer
-  only find bugs that your tests actually hit. We analyze the whole program in
-  one pass, so even code paths your tests never reach get checked — no matter
-  which branch, thread, or foreign-function call the bug hides behind.
-- **AI agents need facts, not opinions.** Reports come back in the same
-  format as rustc errors — file, line, column — plus JSON for tools, a
-  step-by-step trace of how the bug happens, and a concrete hint at the fix.
-  The result is fully deterministic: same input, same output, every time.
-  **No LLM in the loop: exit codes and parsed diagnostics are the only
-  oracles.**
-- **The analysis engine we use speaks C, not Rust.** SVF (from UNSW) has
-  mature bug checkers, but it identifies memory functions by their exact
-  names — `malloc`, `free`, and friends. Rust's compiler renames those
-  symbols beyond recognition, so on unmodified Rust code SVF finds nothing
-  at all — silently. Most of this project is the translation layer that
-  makes SVF understand Rust.
+### Why developer-tooling guardrails instead of better prompts?
 
-### Key design decisions
+AI coding agents routinely treat prompt instructions ("never alias mutable
+raw pointers", "always free allocations on `?` error paths") as soft
+suggestions competing with surrounding context. In `unsafe` Rust, `rustc`
+and `clippy` validate borrow-checking and local lints, yet happily compile
+temporal memory bugs that span function boundaries. This passes
+`cargo clippy -- -D warnings` today (from
+`benchmarks/cases/case_01_raw_ptr_uaf`, comments abridged):
 
-- **Everything ships in one Docker image.** SVF, LLVM, RUPTA, and Rust are
-  all pinned to exact versions inside the image, so results are identical on
-  any machine, and the host only needs Docker — nothing to install or
-  configure.
-- **Same input, same output — always.** Tool arguments, ordering, and locale
-  are all fixed, and reports contain no timestamps. Timeouts and missing
-  tools are reported as explicit errors, never mistaken for "no bugs found."
-  Because output is byte-for-byte reproducible, any change in results is a
-  real regression, not noise.
-- **Reports look like rustc errors.** Every finding is a familiar
-  `file.rs:line:col` location, delivered as JSON with a version number
-  (`v1.0.0`). Existing tools (editors, CI) can render it as-is, and we only
-  ever add fields — never break existing consumers.
-- **We'd rather stay quiet than cry wolf.** A checker that flags the same
-  code twice for two different reasons gets ignored. Findings that point
-  only into the standard library are skipped, and obviously-safe cases are
-  suppressed — but anything we can't classify is always reported. The two
-  known-safe example programs must come back with zero diagnostics, and that
-  is tested on every change.
-- **A small translation layer does the heavy lifting.** Rust's allocator
-  symbols are rewritten to the C names SVF expects before analysis, and
-  SVF's terminal output is converted back into spans, traces, and fix hints
-  afterwards. Both steps have regression tests — an earlier bug in the
-  rewrite once caused SVF to crash outright, and the reproducer is kept
-  in `reproducers/` so it can't happen again.
-- **Results are cached.** A fingerprint of your sources decides whether
-  anything needs to run at all; if nothing changed, the whole pipeline is
-  skipped. After an edit, you pay for one incremental compile plus a fast
-  relink — not a full rebuild.
-- **Each checker runs separately.** SVF's leak, double-free, and
-  file-handle checkers can't share one process (it would only run the
-  first), so we invoke them one at a time to keep full coverage.
-- **The 12 example programs are the specification.** `bench` fails unless
-  all 10 buggy programs are flagged, both safe programs come back clean, and
-  every program passes `cargo check` and `clippy`. New behavior is only
-  accepted when this gate stays green — the tests speak louder than prose.
+```rust
+pub fn read_double_reconstructed(flag: bool) -> i32 {
+    let boxed = Box::new(41_i32);
+    let raw = Box::into_raw(boxed);
+    if flag {
+        drop(unsafe { Box::from_raw(raw) }); // free #1
+    }
+    let reclaimed = unsafe { Box::from_raw(raw) }; // free #2
+    *reclaimed // flag == true ⇒ use-after-free
+}
+```
+
+cargo-svf-guard reports it as `SVF-LEAK-002` (plus `SVF-NULL-DEREF-005`)
+with the exact span and a value-flow trace — see the
+[diagnostic contract](#diagnostic-contract-schema-v100). The evidence
+scales: all 12 example programs pass `cargo check` and clippy, all 10
+seeded-bug programs are flagged, and both known-safe controls report zero
+diagnostics ([Benchmark](#benchmark)). Because the whole contract is exit
+codes plus JSON — `0` clean, `1` findings, `2` infrastructure failure — the
+tool gates CI and agent loops identically, with no LLM in the judgment
+path.
+
+Rather than writing longer system prompts — or relying on an LLM to grade
+its own output — `cargo-svf-guard` wraps upstream static analyzers ([SVF]
+and [RUPTA]) into a **deterministic Cargo CLI and stdio MCP server**, giving
+coding agents fast, `rustc`-style JSON feedback (`DiagnosticReport`) with
+exact source spans and actionable fix constraints.
+
+### Key integration & tooling decisions
+
+- **Subprocess & bitcode boundaries over C++ FFI:** Linking directly
+  against SVF's C++ headers tightly couples a Rust CLI to a specific LLVM
+  RTTI build. Invoking `saber`, `wpa`/`ae`, and `cargo-pta` as isolated
+  subprocesses over cached `.bc` / MIR artifacts keeps the wrapper
+  `#![forbid(unsafe_code)]`, enforces hard per-backend timeouts, and makes
+  upstream SVF/RUPTA upgrades a one-line Dockerfile pin bump.
+- **Signature-aware allocator ABI normalization:** Rust lowers heap
+  allocations into v0-mangled `__rustc` / `__rdl_*` shims that C-oriented
+  value-flow checkers skip by default. A deterministic `.ll` rename pass
+  maps those shims onto standard `malloc`/`free`/`calloc` symbols
+  (preserving exact function arities) so `SABER` tracks real Rust heap
+  lifecycles without analyzing `std` internals.
+- **Crate-scoped diagnostic translation:** Raw analyzer stderr and LLVM IR
+  locations are noisy for automated agent loops. `diag-translator` maps
+  findings back to workspace `src/*.rs:line:col` spans and filters out
+  `std` sysroot paths and `NonNull::dangling()` alignment sentinels —
+  keeping safe RAII controls clean while surfacing real `unsafe` bugs.
+  Suppression never guesses, though: anything the filter can't classify is
+  always reported, and both safe controls are asserted at zero diagnostics
+  on every change.
 
 ## CLI
 

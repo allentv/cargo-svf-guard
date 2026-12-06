@@ -83,6 +83,71 @@ flowchart LR
    point into `std`/sysroot sources are dropped — that is what keeps the
    negative controls clean.
 
+## Design notes & motivation
+
+### Why this exists
+
+- **Linters can't catch these bugs.** `cargo check` and `cargo clippy` make
+  sure your code compiles and follows style rules — not that it frees what
+  it allocates. All 12 example programs in this repo pass both tools, yet 10
+  of them hide real bugs: leaks, double frees, use-after-free, out-of-bounds
+  writes.
+- **Running the code isn't enough either.** Tools like Miri and AddressSanitizer
+  only find bugs that your tests actually hit. We analyze the whole program in
+  one pass, so even code paths your tests never reach get checked — no matter
+  which branch, thread, or foreign-function call the bug hides behind.
+- **AI agents need facts, not opinions.** Reports come back in the same
+  format as rustc errors — file, line, column — plus JSON for tools, a
+  step-by-step trace of how the bug happens, and a concrete hint at the fix.
+  The result is fully deterministic: same input, same output, every time.
+  **No LLM in the loop: exit codes and parsed diagnostics are the only
+  oracles.**
+- **The analysis engine we use speaks C, not Rust.** SVF (from UNSW) has
+  mature bug checkers, but it identifies memory functions by their exact
+  names — `malloc`, `free`, and friends. Rust's compiler renames those
+  symbols beyond recognition, so on unmodified Rust code SVF finds nothing
+  at all — silently. Most of this project is the translation layer that
+  makes SVF understand Rust.
+
+### Key design decisions
+
+- **Everything ships in one Docker image.** SVF, LLVM, RUPTA, and Rust are
+  all pinned to exact versions inside the image, so results are identical on
+  any machine, and the host only needs Docker — nothing to install or
+  configure.
+- **Same input, same output — always.** Tool arguments, ordering, and locale
+  are all fixed, and reports contain no timestamps. Timeouts and missing
+  tools are reported as explicit errors, never mistaken for "no bugs found."
+  Because output is byte-for-byte reproducible, any change in results is a
+  real regression, not noise.
+- **Reports look like rustc errors.** Every finding is a familiar
+  `file.rs:line:col` location, delivered as JSON with a version number
+  (`v1.0.0`). Existing tools (editors, CI) can render it as-is, and we only
+  ever add fields — never break existing consumers.
+- **We'd rather stay quiet than cry wolf.** A checker that flags the same
+  code twice for two different reasons gets ignored. Findings that point
+  only into the standard library are skipped, and obviously-safe cases are
+  suppressed — but anything we can't classify is always reported. The two
+  known-safe example programs must come back with zero diagnostics, and that
+  is tested on every change.
+- **A small translation layer does the heavy lifting.** Rust's allocator
+  symbols are rewritten to the C names SVF expects before analysis, and
+  SVF's terminal output is converted back into spans, traces, and fix hints
+  afterwards. Both steps have regression tests — an earlier bug in the
+  rewrite once caused SVF to crash outright, and the reproducer is kept
+  in `reproducers/` so it can't happen again.
+- **Results are cached.** A fingerprint of your sources decides whether
+  anything needs to run at all; if nothing changed, the whole pipeline is
+  skipped. After an edit, you pay for one incremental compile plus a fast
+  relink — not a full rebuild.
+- **Each checker runs separately.** SVF's leak, double-free, and
+  file-handle checkers can't share one process (it would only run the
+  first), so we invoke them one at a time to keep full coverage.
+- **The 12 example programs are the specification.** `bench` fails unless
+  all 10 buggy programs are flagged, both safe programs come back clean, and
+  every program passes `cargo check` and `clippy`. New behavior is only
+  accepted when this gate stays green — the tests speak louder than prose.
+
 ## CLI
 
 ```sh

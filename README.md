@@ -34,6 +34,10 @@ docker run --rm -v "$PWD":/work cargo-svf-guard \
 
 ## How it works
 
+Four stages — extract, rename, analyze, translate — each cached and
+reproducible. The diagram shows the data flow; the notes below say what
+each stage does and why.
+
 ```mermaid
 flowchart LR
     subgraph extract ["cargo-ir-extract (cached)"]
@@ -58,30 +62,48 @@ flowchart LR
     T --> F["DiagnosticReport (JSON)<br/>check · bench · mcp"]
 ```
 
-1. **Extract** — the crate (plus workspace/path dependencies) is rebuilt with
-   full debug info under `target/svf-cache/`; `<key>` hashes `Cargo.toml`,
-   every local package's `.rs` sources, `Cargo.lock`, `rustc -vV`, and the
-   extraction flags. When `<key>/merged.svf.bc` already exists the whole
-   pipeline is skipped (no cargo build, no relink); on a miss, the cargo
-   build itself reuses the stable `svf-cache/cargo-target/`, so an edited
-   `src/lib.rs` costs one incremental compile plus a seconds-fast relink.
-   `std`/`core`/`alloc` are never linked in — they stay external calls that
-   SVF answers from its built-in allocator summaries.
-2. **Rename** — SABER classifies allocation sites by *exact callee name*.
-   Rust's allocator ABI reaches bitcode as v0-mangled `__rustc` shim symbols;
-   a deterministic `.ll` rewrite maps them (and `alloc::alloc::*`, legacy
-   manglings, `__rdl_*` hooks) onto the C names SVF models, so leak and
-   double-free slicing works on real Rust modules.
-3. **Analyze** — pluggable backends behind one trait: `saber` (leak,
-   double-free, file-descriptor checkers — one invocation each, upstream
-   dispatches a single checker per run), `wpa` (Andersen points-to plus the
-   abstract-execution null-deref/buffer-overflow detectors in `no-main` entry
-   mode for libraries), and `rupta` (MIR pointer analysis).
-4. **Translate** — SVF's terminal findings plus their embedded
+1. **Extract** — the crate (plus workspace and path dependencies) is rebuilt
+   with full debug info into a private directory under `target/svf-cache/`.
+   Whether anything needs to run at all is decided by a fingerprint of
+   `Cargo.toml`, `Cargo.lock`, every local `.rs` source, `rustc -vV`, and the
+   extraction flags: if that fingerprint's directory already holds
+   `merged.svf.bc`, the whole pipeline is skipped — no cargo build, no
+   relink. On a miss, the build reuses a stable target directory, so an
+   edited `src/lib.rs` costs one incremental compile plus a seconds-fast
+   relink. `std`/`core`/`alloc` are never linked in; they stay external
+   calls that [SVF] answers from its built-in allocator summaries.
+2. **Rename** — SABER classifies allocation sites by *exact callee name*,
+   and Rust's allocator ABI reaches bitcode as mangled symbols SABER has
+   never heard of:
+
+   ```llvm
+   ; before — what rustc 1.98 actually emits
+   %5 = call ptr @_RNvCs1njKG4L9aB3_7___rustc12___rust_alloc(i64 %s, i64 %a)
+   ; after — the name SABER's table knows
+   %5 = call ptr @malloc(i64 %s, i64 %a)
+   ```
+
+   A deterministic `.ll` rewrite performs this mapping — covering v0
+   `__rustc` shims, `alloc::alloc::*`, legacy manglings, and `__rdl_*`
+   hooks — while preserving each function's arity, so leak and double-free
+   slicing works on real Rust modules. Without it, SABER reports *nothing
+   at all* (silently, not an error); its fixtures are the guardrail.
+3. **Analyze** — one trait, three interchangeable backends:
+   - `saber` — leak, double-free, and file-descriptor checkers. SVF's
+     binary honors only the first checker flag you pass, so each checker
+     runs as its own invocation.
+   - `wpa` / `ae` — Andersen points-to plus the null-deref and
+     buffer-overflow detectors, run in `no-main` entry mode so library
+     crates (no `main`) analyze cleanly.
+   - `rupta` — [RUPTA]'s MIR-level pointer analysis.
+4. **Translate** — [SVF]'s terminal findings plus their embedded
    `!DILocation` fragments become `SourceSpan`s (`src/lib.rs:line:col`),
-   value-flow traces, and per-rule structural constraints. Findings that only
-   point into `std`/sysroot sources are dropped — that is what keeps the
-   negative controls clean.
+   value-flow traces, and per-rule structural constraints. Findings that
+   only point into `std`/sysroot sources are dropped — except SABER's
+   source-sink rules, which are kept without a span rather than discarded,
+   and anything the filter cannot classify, which is always kept. That
+   conservative split is what keeps both negative controls at zero
+   diagnostics on every run ([Benchmark](#benchmark)).
 
 ## Design notes & motivation
 
